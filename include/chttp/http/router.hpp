@@ -65,6 +65,22 @@ struct Response {
         content_length_override.reset();
     }
 
+    // Owning overload: an rvalue std::string is MOVED into body_owned instead
+    // of being viewed (a view into a temporary would dangle after the call).
+    template <typename S>
+    requires std::is_same_v<S, std::string>
+    CHTTP_FORCE_INLINE void text(S&& s, int code = 200) noexcept {
+        status_code = code;
+        content_type = kCtTextPlain;
+        ct_ptr_ = kCtTextPlain;
+        ct_kind_ = 0;
+        body_owned = std::move(s);
+        body_view = body_owned;
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
+        content_length_override.reset();
+    }
+
     CHTTP_FORCE_INLINE void json(std::string_view s, int code = 200) noexcept {
         status_code = code;
         content_type = kCtAppJson;
@@ -72,6 +88,20 @@ struct Response {
         ct_kind_ = 1;
         body_view = s;
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
+        content_length_override.reset();
+    }
+
+    template <typename S>
+    requires std::is_same_v<S, std::string>
+    CHTTP_FORCE_INLINE void json(S&& s, int code = 200) noexcept {
+        status_code = code;
+        content_type = kCtAppJson;
+        ct_ptr_ = kCtAppJson;
+        ct_kind_ = 1;
+        body_owned = std::move(s);
+        body_view = body_owned;
         body_writer = nullptr;
         body_writer_ctx = nullptr;
         content_length_override.reset();
@@ -109,6 +139,20 @@ struct Response {
         ct_kind_ = 255;
         body_view = s;
         body_owned.clear();
+        body_writer = nullptr;
+        body_writer_ctx = nullptr;
+        content_length_override.reset();
+    }
+
+    template <typename S>
+    requires std::is_same_v<S, std::string>
+    CHTTP_FORCE_INLINE void html(S&& s, int code = 200) noexcept {
+        status_code = code;
+        content_type = kCtTextHtml;
+        ct_ptr_ = kCtTextHtml;
+        ct_kind_ = 255;
+        body_owned = std::move(s);
+        body_view = body_owned;
         body_writer = nullptr;
         body_writer_ctx = nullptr;
         content_length_override.reset();

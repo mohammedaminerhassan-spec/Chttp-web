@@ -262,6 +262,24 @@ static void test_router() {
     Response bresp;
     rm.dispatch(rm.match_entry(HttpMethod::GET, "/blocked", params), breq, bresp);
     CHECK(open_hits == 1 && bresp.status_code == 401);
+
+    // Owning-string overloads: temporaries must be MOVED, not viewed
+    // (regression: res.text(std::string(...)) used to dangle — ASan trap).
+    {
+        Response ro;
+        ro.text(std::string(100, 'a'));
+        CHECK(ro.body().size() == 100 && ro.body().front() == 'a' && ro.body().back() == 'a');
+        Response rj;
+        rj.json(std::string(50, 'b'));
+        CHECK(rj.body().size() == 50 && rj.content_type == "application/json");
+        Response rh;
+        rh.html(std::string(40, 'c'));
+        CHECK(rh.body().size() == 40 && rh.content_type.find("text/html") != std::string_view::npos);
+        // string_view overloads still work for literals and live views.
+        Response rl;
+        rl.text("literal");
+        CHECK(rl.body() == "literal");
+    }
 }
 
 static void test_json() {
