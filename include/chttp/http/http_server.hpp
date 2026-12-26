@@ -199,6 +199,7 @@ private:
         struct __kernel_timespec timeout_ts{0, 50 * 1000 * 1000}; // 50 ms tick wakeup
         std::vector<Connection*> wait_recv; // FIFO queue of conns waiting for a free slice
         std::size_t              wait_head = 0;
+        std::vector<int>         pending_accept_fds; // accepted fds parked while conn pool was full
 
         ~UringState() noexcept {
             if (initialized) {
@@ -231,6 +232,7 @@ private:
         std::thread                               thread;
         std::uint64_t                             now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
         std::uint32_t                             poll_tick    = 0;
+        bool                                      accept_deferred = false; // pool was full at last accept drain; retry when a slot frees
         std::uint64_t                             last_date_ms = 0;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         std::unique_ptr<UringState> uring;

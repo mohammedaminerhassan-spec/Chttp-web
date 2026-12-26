@@ -508,6 +508,58 @@ static void test_http_client_features() {
     }
 }
 
+static void test_accept_after_pool_free() {
+    // Regression: with max_conns=1 and EPOLLET, a connection queued in the
+    // listen backlog while the pool was full must be served after a slot
+    // frees, without needing a brand-new connection to re-trigger accept.
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.threads = 1;
+    cfg.max_conns = 1;
+    HttpServer server(cfg);
+    server.router().get("/target", [](const HttpRequest&, Response& res) { res.text("ok-target"); });
+    CHECK(server.bind());
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    CHECK(server.start_async());
+
+    auto send_req = [](TcpSocket& s) {
+        const std::string r = "GET /target HTTP/1.1\r\nHost: x\r\n\r\n";
+        std::size_t sent = 0;
+        return s.send_some(reinterpret_cast<const std::uint8_t*>(r.data()), r.size(), sent) == IoResult::Ok;
+    };
+    auto read_until = [](TcpSocket& s, const char* needle) {
+        std::string got;
+        std::uint8_t buf[1024];
+        for (int i = 0; i < 50; ++i) {
+            std::size_t nr = 0;
+            if (s.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) return false;
+            got.append(reinterpret_cast<const char*>(buf), nr);
+            if (got.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    TcpSocket a = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+    CHECK(a.valid());
+    a.set_recv_timeout_ms(3000);
+    CHECK(send_req(a));
+    CHECK(read_until(a, "ok-target")); // A occupies the only slot (keep-alive open)
+
+    TcpSocket b = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+    CHECK(b.valid());
+    CHECK(send_req(b));
+    b.set_recv_timeout_ms(200);
+    CHECK(!read_until(b, "ok-target")); // queued in backlog: no response yet
+
+    a.close(); // frees the only slot; B must now be accepted and served
+    b.set_recv_timeout_ms(3000);
+    CHECK(read_until(b, "ok-target"));
+
+    server.stop();
+}
+
 static void test_static_files_and_middleware() {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -820,6 +872,7 @@ int main() {
     test_timer_wheel();
     test_server_and_client_loopback();
     test_http_client_features();
+    test_accept_after_pool_free();
     test_static_files_and_middleware();
 
     if (g_failures == 0) {

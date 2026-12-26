@@ -372,16 +372,28 @@ HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, 
 }
 
 void HttpServer::handle_accept(Worker* w) noexcept {
+    w->accept_deferred = false;
     TcpSocket& lsock = w->listen_sock.valid() ? w->listen_sock : listen_sock_;
     // Drain accept queue completely until WouldBlock (required for Linux EPOLLET)
     for (;;) {
+        // Check BEFORE accept_one: accepting then failing to park the fd would
+        // drop a queued connection. Defer instead (drained when a slot frees).
+        if (w->conn_pool.available() == 0) {
+            w->accept_deferred = true;
+            break;
+        }
         TcpSocket client = lsock.accept_one();
         if (!client.valid()) break;
 
         bool pool_exhausted = false;
         Connection* conn = setup_accepted(w, std::move(client), pool_exhausted);
         if (CHTTP_UNLIKELY(!conn)) {
-            if (pool_exhausted) break;
+            if (pool_exhausted) {
+                // EPOLLET will not re-fire for already-queued connections:
+                // remember to drain the backlog when a slot frees (serve_worker).
+                w->accept_deferred = true;
+                break;
+            }
             continue;
         }
 
@@ -417,6 +429,12 @@ void HttpServer::serve_worker(Worker* w) noexcept {
                 w->last_date_ms = w->now_ms;
                 DateCache::refresh();
             }
+        }
+        // A slot may have freed (close in the batch above): drain the accept
+        // backlog that EPOLLET will not re-notify for already-queued conns.
+        if (w->accept_deferred && w->conn_pool.available() > 0) {
+            w->accept_deferred = false;
+            handle_accept(w);
         }
     }
 }
@@ -1488,8 +1506,23 @@ void HttpServer::uring_loop(Worker* w) noexcept {
     auto can_close_now = [](Connection* c) noexcept {
         return !c->uring_send_pending && (!c->pending_tx || c->pending_tx->empty());
     };
+    auto drain_pending_accepts = [&]() noexcept {
+        while (!u.pending_accept_fds.empty() && w->conn_pool.available() > 0) {
+            const int fd = u.pending_accept_fds.back();
+            u.pending_accept_fds.pop_back();
+            bool exhausted = false;
+            Connection* conn = setup_accepted(w, TcpSocket(fd), exhausted);
+            if (conn) {
+                arm_idle_timer(w, conn);
+                uring_submit_recv(w, conn);
+            } else if (exhausted) {
+                break; // unreachable given the available() pre-check (same thread); fd already closed
+            }
+        }
+    };
     bool had_events = false;
     while (running_.load(std::memory_order_acquire)) {
+        drain_pending_accepts();
         submit_accept();
         submit_timeout();
         drain_wait_recv();
@@ -1522,23 +1555,32 @@ void HttpServer::uring_loop(Worker* w) noexcept {
             if (ud_val == 1u) {
                 u.accept_pending = false;
                 if (res >= 0) {
-                    bool exhausted = false;
-                    Connection* conn = setup_accepted(w, TcpSocket(res), exhausted);
-                    if (conn) {
-                        arm_idle_timer(w, conn);
-                        uring_submit_recv(w, conn);
-                    }
-                    // Drain any additional queued accepts in this same wakeup.
-                    if (!exhausted) {
-                        TcpSocket& ls = w->listen_sock.valid() ? w->listen_sock : listen_sock_;
-                        for (;;) {
-                            TcpSocket extra = ls.accept_one();
-                            if (!extra.valid()) break;
-                            bool ex2 = false;
-                            Connection* c2 = setup_accepted(w, std::move(extra), ex2);
-                            if (!c2) { if (ex2) break; continue; }
-                            arm_idle_timer(w, c2);
-                            uring_submit_recv(w, c2);
+                    if (w->conn_pool.available() == 0) {
+                        // Park the fd instead of dropping the queued connection;
+                        // drained at loop top once a slot frees.
+                        u.pending_accept_fds.push_back(res);
+                    } else {
+                        bool exhausted = false;
+                        Connection* conn = setup_accepted(w, TcpSocket(res), exhausted);
+                        if (conn) {
+                            arm_idle_timer(w, conn);
+                            uring_submit_recv(w, conn);
+                        }
+                        // exhausted is unreachable here (available() checked above,
+                        // same thread owns the pool); setup failure = TLS reject.
+                        // Drain any additional queued accepts in this same wakeup.
+                        if (!exhausted) {
+                            TcpSocket& ls = w->listen_sock.valid() ? w->listen_sock : listen_sock_;
+                            for (;;) {
+                                if (w->conn_pool.available() == 0) break;
+                                TcpSocket extra = ls.accept_one();
+                                if (!extra.valid()) break;
+                                bool ex2 = false;
+                                Connection* c2 = setup_accepted(w, std::move(extra), ex2);
+                                if (!c2) { if (ex2) break; continue; }
+                                arm_idle_timer(w, c2);
+                                uring_submit_recv(w, c2);
+                            }
                         }
                     }
                 }
@@ -1683,6 +1725,8 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         w->loop.timers().tick(w->now_ms);
     }
 
+    for (int fd : u.pending_accept_fds) ::close(fd);
+    u.pending_accept_fds.clear();
     ::io_uring_queue_exit(&ring);
     u.initialized = false;
     w->uring_mode = false;
