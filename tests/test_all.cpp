@@ -560,6 +560,53 @@ static void test_accept_after_pool_free() {
     server.stop();
 }
 
+static void test_read_backpressure() {
+    // Regression: 20 pipelined requests x 100 KB responses with a tiny
+    // max_pending_tx must ALL arrive (old code closed the conn once queued
+    // output exceeded the cap, delivering only ~8 of 10 MB). The server must
+    // pause reading/processing under backpressure and resume on drain.
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.threads = 1;
+    cfg.max_conns = 64;
+    cfg.max_pending_tx = 256 * 1024;
+    HttpServer server(cfg);
+    server.router().get("/big", [](const HttpRequest&, Response& res) {
+        static const std::string big(100000, 'a');
+        res.text(big);
+    });
+    CHECK(server.bind());
+    const std::uint16_t port = server.bound_port();
+    CHECK(port > 0);
+    CHECK(server.start_async());
+
+    TcpSocket c = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+    CHECK(c.valid());
+    c.set_recv_buf(8192); // tiny window: server send buffer fills fast
+    c.set_recv_timeout_ms(8000);
+    std::string reqs;
+    for (int i = 0; i < 20; ++i) reqs += "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+    std::size_t sent = 0;
+    CHECK(c.send_some(reinterpret_cast<const std::uint8_t*>(reqs.data()), reqs.size(), sent) == IoResult::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let server fill buffers + pause
+
+    std::size_t total = 0;
+    std::uint8_t buf[16384];
+    bool eof = false;
+    while (total < 2002420u) { // 20 x (100121 wire bytes with current builder) -- see below
+        std::size_t nr = 0;
+        const IoResult rr = c.recv_some(buf, sizeof(buf), nr);
+        if (rr == IoResult::Eof) { eof = true; break; }
+        CHECK(rr == IoResult::Ok);
+        if (rr != IoResult::Ok) break;
+        total += nr;
+    }
+    CHECK(!eof);
+    CHECK(total >= 2000000u); // all 20 x 100000 body bytes arrived
+    server.stop();
+}
+
 static void test_static_files_and_middleware() {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -873,6 +920,7 @@ int main() {
     test_server_and_client_loopback();
     test_http_client_features();
     test_accept_after_pool_free();
+    test_read_backpressure();
     test_static_files_and_middleware();
 
     if (g_failures == 0) {

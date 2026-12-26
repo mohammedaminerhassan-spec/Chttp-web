@@ -131,6 +131,7 @@ private:
         ConnState              state          = ConnState::Http;
         bool                   keep_alive     = true;
         bool                   ws_awaiting_pong = false;
+        bool                   read_paused    = false; // backpressure: pending_tx too large, stop reading/processing
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
         bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn
@@ -298,6 +299,11 @@ private:
     void process_read_data(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
     bool feed_tls(Connection* conn, const std::uint8_t* data, std::size_t len) noexcept;
     void conn_want_write(Connection* conn) noexcept;
+    [[nodiscard]] std::size_t queued_tx_bytes(const Connection* conn) const noexcept {
+        return conn->pending_tx ? conn->pending_tx->size() - conn->tx_offset : 0;
+    }
+    void set_read_interest(Connection* conn, bool want_read) noexcept;
+    void maybe_resume_read(Connection* conn) noexcept;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     bool init_uring(Worker* w) noexcept;
     void uring_loop(Worker* w) noexcept;

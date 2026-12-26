@@ -447,7 +447,42 @@ void HttpServer::conn_want_write(Connection* conn) noexcept {
         return;
     }
 #endif
-    conn->worker->loop.modify(conn->sock.native_handle(), kEvRead | kEvWrite);
+    set_read_interest(conn, !conn->read_paused);
+}
+
+void HttpServer::set_read_interest(Connection* conn, bool want_read) noexcept {
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    if (conn->worker->uring_mode) return; // recv gated by read_paused in uring_submit_recv
+#endif
+    std::uint32_t ev = want_read ? kEvRead : 0u;
+    if (queued_tx_bytes(conn) > 0) ev |= kEvWrite;
+    if (ev == 0) ev = kEvWrite;
+    conn->worker->loop.modify(conn->sock.native_handle(), ev);
+}
+
+// Resume reading/processing after backpressure drains below the low watermark.
+void HttpServer::maybe_resume_read(Connection* conn) noexcept {
+    if (!conn->read_paused) return;
+    if (queued_tx_bytes(conn) > cfg_.max_pending_tx / 4) return;
+    conn->read_paused = false;
+    if (conn->state == ConnState::Closing) return;
+    if (conn->partial_rx != nullptr && !conn->partial_rx->empty()) {
+        if (conn->state == ConnState::Http) {
+            process_http(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
+                         conn->partial_rx->size());
+        } else if (conn->state == ConnState::WebSocket) {
+            process_ws(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
+                       conn->partial_rx->size());
+        }
+    }
+    if (conn->read_paused || conn->state == ConnState::Closing) return; // re-paused while processing
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+    if (conn->worker->uring_mode) {
+        uring_submit_recv(conn->worker, conn);
+        return;
+    }
+#endif
+    set_read_interest(conn, true);
 }
 
 void HttpServer::process_read_data(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
@@ -508,7 +543,7 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
     }
     // Decrypt all available TLS records
     std::uint8_t plain[16384];
-    while (conn->state != ConnState::Closing) {
+    while (conn->state != ConnState::Closing && !conn->read_paused) {
         std::size_t dn = 0;
         TlsStatus st = conn->tls->read(plain, sizeof(plain), dn);
         if (st == TlsStatus::Ok && dn > 0) {
@@ -559,23 +594,23 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
     // (or backpressure data is queued), append to pending_tx and drain on completion.
     if (w->uring_mode && conn->uring_send_pending) {
         if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
-        if (CHTTP_UNLIKELY(!conn->pending_tx ||
-                           conn->pending_tx->size() - conn->tx_offset + len > cfg_.max_pending_tx)) {
+        if (CHTTP_UNLIKELY(!conn->pending_tx)) {
             conn->state = ConnState::Closing;
             return false;
         }
         conn->pending_tx->append(static_cast<const char*>(data), len);
+        if (queued_tx_bytes(conn) > cfg_.max_pending_tx) conn->read_paused = true;
         return true;
     }
 #endif
 
     // If there is already queued backpressure data, append to pending_tx
     if (CHTTP_UNLIKELY(conn->pending_tx != nullptr && !conn->pending_tx->empty())) {
-        if (CHTTP_UNLIKELY(conn->pending_tx->size() - conn->tx_offset + len > cfg_.max_pending_tx)) {
-            conn->state = ConnState::Closing;
-            return false;
-        }
         conn->pending_tx->append(static_cast<const char*>(data), len);
+        if (queued_tx_bytes(conn) > cfg_.max_pending_tx) {
+            conn->read_paused = true;
+            set_read_interest(conn, false);
+        }
         return true;
     }
 
@@ -600,11 +635,9 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
             add_relaxed(w->total_bytes_out, nsent);
         } else if (r == IoResult::WouldBlock) {
             const std::size_t rem = len - sent_total;
-            if (CHTTP_UNLIKELY(rem > cfg_.max_pending_tx)) {
-                conn->state = ConnState::Closing;
-                return false;
-            }
             // Allocate pending_tx ON DEMAND only when socket buffer is full!
+            // Queue regardless of size (a single response may exceed the cap);
+            // read backpressure bounds further generation (see process_http).
             if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
             if (CHTTP_UNLIKELY(!conn->pending_tx)) {
                 conn->state = ConnState::Closing;
@@ -612,6 +645,7 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
             }
             conn->pending_tx->assign(reinterpret_cast<const char*>(ptr + sent_total), rem);
             conn->tx_offset = 0;
+            if (rem > cfg_.max_pending_tx) conn->read_paused = true;
             conn_want_write(conn);
             return true;
         } else {
@@ -668,6 +702,7 @@ void HttpServer::flush_pending(Connection* conn) noexcept {
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
             if (w->uring_mode) conn_want_write(conn); // re-arm POLLOUT (epoll ET re-arms via modify in write path)
 #endif
+            maybe_resume_read(conn);
             return;
         } else {
             conn->state = ConnState::Closing;
@@ -681,10 +716,12 @@ void HttpServer::flush_pending(Connection* conn) noexcept {
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     if (w->uring_mode) {
         if (conn->state == ConnState::Closing) close_conn(conn);
+        else maybe_resume_read(conn);
         return;
     }
 #endif
-    w->loop.modify(conn->sock.native_handle(), kEvRead);
+    if (conn->read_paused) maybe_resume_read(conn);
+    else w->loop.modify(conn->sock.native_handle(), kEvRead);
 }
 
 void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexcept {
@@ -715,12 +752,12 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
 
                 if (CHTTP_UNLIKELY(conn->tls != nullptr)) {
                     if (feed_tls(conn, w->recv_buf.data(), nread)) closed = true;
-                    if (closed || conn->state == ConnState::Closing) break;
+                    if (closed || conn->state == ConnState::Closing || conn->read_paused) break;
                     continue;
                 }
 
                 process_read_data(conn, w->recv_buf.data(), nread);
-                if (conn->state == ConnState::Closing) break;
+                if (conn->state == ConnState::Closing || conn->read_paused) break;
                 // If kernel returned less than buffer size, we already drained it — skip redundant recv()!
                 if (nread < w->recv_buf.size()) break;
             } else if (r == IoResult::WouldBlock) {
@@ -1154,6 +1191,33 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             conn->state = ConnState::Closing;
             break;
         }
+
+        // Read backpressure: if queued output exceeds the cap, flush the cork,
+        // stash the unprocessed tail, and stop reading/processing until the
+        // peer drains (maybe_resume_read). Never drop queued responses.
+        if (CHTTP_UNLIKELY(queued_tx_bytes(conn) + cork_pos > cfg_.max_pending_tx)) {
+            if (cork_pos > 0) {
+                write_or_queue(conn, w->send_buf.data(), cork_pos);
+                cork_pos = 0;
+            }
+            if (queued_tx_bytes(conn) > cfg_.max_pending_tx) {
+                if (offset < len) {
+                    if (!conn->partial_rx) {
+                        conn->partial_rx = new (std::nothrow) std::string(
+                            reinterpret_cast<const char*>(data + offset), len - offset);
+                    } else if (offset > 0) {
+                        conn->partial_rx->erase(0, offset);
+                    }
+                    if (!conn->partial_rx) conn->state = ConnState::Closing;
+                }
+                if (conn->state != ConnState::Closing) {
+                    conn->read_paused = true;
+                    conn_want_write(conn);
+                    set_read_interest(conn, false);
+                }
+                return;
+            }
+        }
     }
 
     if (cork_pos > 0) {
@@ -1411,7 +1475,7 @@ void HttpServer::maybe_release_deferred(Worker* w, Connection* conn) noexcept {
 }
 
 void HttpServer::uring_submit_recv(Worker* w, Connection* conn) noexcept {
-    if (conn->uring_deferred || conn->state == ConnState::Closing ||
+    if (conn->uring_deferred || conn->read_paused || conn->state == ConnState::Closing ||
         conn->uring_slice >= 0 || conn->uring_in_wait) return;
     UringState& u = *w->uring;
     if (u.free_count == 0) {
