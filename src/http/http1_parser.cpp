@@ -22,6 +22,14 @@ CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
     return sv;
 }
 
+// Bare LF or NUL inside a header value is a smuggling vector (RFC 9112 §5:
+// field values must not contain raw CR/LF; CR is impossible here because the
+// value ends at the first CR, but a bare LF/NUL before it is not).
+CHTTP_FORCE_INLINE bool has_forbidden_value_char(std::string_view v) noexcept {
+    return simd::find_byte(v.data(), v.size(), '\n') != nullptr ||
+           simd::find_byte(v.data(), v.size(), '\0') != nullptr;
+}
+
 CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noexcept {
     for (char ch : name) {
         const auto c = static_cast<unsigned char>(ch);
@@ -241,6 +249,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         // `nl` is the first '\r' from `p`, so the header value is guaranteed CR-free.
         if (CHTTP_LIKELY(nl - p >= 5 && is_host_colon(p))) {
             const std::string_view value = trim_ows({p + 5, static_cast<std::size_t>(nl - (p + 5))});
+            if (CHTTP_UNLIKELY(has_forbidden_value_char(value))) return ParseResult::Error;
             if (CHTTP_UNLIKELY(!out.headers.push_back(Header{{p, 4}, value}))) {
                 return ParseResult::Error;
             }
@@ -254,8 +263,10 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        // `nl` is the first '\r' from `p`, so the value cannot contain '\r'.
+        // `nl` is the first '\r' from `p`, so the value cannot contain '\r' —
+        // but a bare LF/NUL before it is still a smuggling risk: reject.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(has_forbidden_value_char(value))) return ParseResult::Error;
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error; // Reject header flood (> kMaxHeaders)
@@ -403,8 +414,10 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        // `nl` is the first '\r' from `p`, so the value cannot contain '\r'.
+        // `nl` is the first '\r' from `p`, so the value cannot contain '\r' —
+        // but a bare LF/NUL before it is still a smuggling risk: reject.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(has_forbidden_value_char(value))) return ParseResult::Error;
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error;

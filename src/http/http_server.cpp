@@ -796,10 +796,37 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
 
     while (offset < len && conn->state == ConnState::Http) {
         std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
+
+        // Incremental-parse shortcut: headers already parsed on a previous
+        // chunk and the exact total length is known — while the body is still
+        // arriving, skip the full reparse (was O(n^2) on slow-drip bodies).
+        if (CHTTP_UNLIKELY(conn->hdr_end_cached > 0)) {
+            if (view.size() < conn->total_len_cached) {
+                if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                return;
+            }
+            conn->hdr_end_cached = 0;
+            conn->total_len_cached = 0;
+        }
+
         std::size_t consumed = 0;
         ParseResult pr = Http1Parser::parse_request(view, req, consumed);
 
         if (pr == ParseResult::Incomplete) {
+            // RFC 9110 §10.1.1: answer Expect: 100-continue as soon as the
+            // header has been parsed so the client can send the body now.
+            if (!conn->expect_continue_sent) {
+                const std::string_view exp = req.get_header("Expect");
+                if (!exp.empty() && simd::eq_icase(exp, "100-continue")) {
+                    if (cork_pos > 0) {
+                        write_or_queue(conn, w->send_buf.data(), cork_pos);
+                        cork_pos = 0;
+                    }
+                    static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                    write_or_queue(conn, k100, sizeof(k100) - 1);
+                    conn->expect_continue_sent = true;
+                }
+            }
             // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
             const std::size_t cap = view.find("\r\n\r\n") == std::string_view::npos
                                         ? cfg_.max_header_size
@@ -822,6 +849,16 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 conn->partial_rx->erase(0, offset);
             }
             if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            // Cache complete-headers state so body drip doesn't reparse from 0.
+            if (!req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
+                if (const char* he = simd::find_header_end(view.data(), view.size())) {
+                    const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
+                    if (hend <= cfg_.max_header_size) {
+                        conn->hdr_end_cached = hend;
+                        conn->total_len_cached = hend + req.content_length;
+                    }
+                }
+            }
             return;
         }
 

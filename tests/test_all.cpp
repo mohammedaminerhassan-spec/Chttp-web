@@ -131,6 +131,25 @@ static void test_http1_parser_and_builder() {
     CHECK(Http1Parser::parse_response(resp_wire2, rv2, rcons2) == ParseResult::Complete);
     CHECK(rv2.status_code == 200 && rv2.body == "{\"ok\":true}");
 
+    // Bare LF or NUL inside a header value must be rejected (smuggling guard).
+    {
+        const std::string bad_lf = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a\nb\r\n\r\n";
+        HttpRequest breq;
+        std::size_t bc = 0;
+        CHECK(Http1Parser::parse_request(bad_lf, breq, bc) == ParseResult::Error);
+        std::string bad_nul = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a";
+        bad_nul.push_back('\0');
+        bad_nul += "b\r\n\r\n";
+        HttpRequest breq2;
+        std::size_t bc2 = 0;
+        CHECK(Http1Parser::parse_request(bad_nul, breq2, bc2) == ParseResult::Error);
+        // Same guard on the response parser path.
+        const std::string bad_resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-T: a\nb\r\n\r\nok";
+        HttpResponseView brv;
+        std::size_t brc = 0;
+        CHECK(Http1Parser::parse_response(bad_resp, brv, brc) == ParseResult::Error);
+    }
+
     // Chunked decoder
     constexpr std::string_view chunked = "5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
     char dec[64]{};
@@ -453,6 +472,44 @@ static void test_http_client_features() {
         CHECK(r.ok && r.status_code == 200 && r.body.size() == 100011u);
         CHECK(r.body.starts_with("{\"data\":\"aaaaaaaa"));
         CHECK(r.body.ends_with("aa\"}"));
+    }
+    // HEAD on a GET-only route: falls back to the GET handler, body suppressed.
+    {
+        HttpClient client(3000);
+        auto h = client.head(urlbase + "/target");
+        CHECK(h.ok && h.status_code == 200 && h.body.empty());
+        CHECK(h.raw_headers.find("Content-Length: 9") != std::string::npos);
+    }
+    // Expect: 100-continue — interim response arrives before the body is sent.
+    {
+        TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+        CHECK(raw.valid());
+        raw.set_recv_timeout_ms(3000);
+        const std::string hdr =
+            "POST /echo307 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n";
+        std::size_t sent = 0;
+        CHECK(raw.send_some(reinterpret_cast<const std::uint8_t*>(hdr.data()), hdr.size(), sent) == IoResult::Ok);
+        std::string got;
+        std::uint8_t buf[1024];
+        bool saw100 = false;
+        for (int i = 0; i < 20 && !saw100; ++i) {
+            std::size_t nr = 0;
+            if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) break;
+            got.append(reinterpret_cast<const char*>(buf), nr);
+            if (got.find("100 Continue") != std::string::npos) saw100 = true;
+        }
+        CHECK(saw100);
+        const std::string body = "hello";
+        sent = 0;
+        CHECK(raw.send_some(reinterpret_cast<const std::uint8_t*>(body.data()), body.size(), sent) == IoResult::Ok);
+        bool saw200 = false;
+        for (int i = 0; i < 20 && !saw200; ++i) {
+            std::size_t nr = 0;
+            if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) break;
+            got.append(reinterpret_cast<const char*>(buf), nr);
+            if (got.find("200") != std::string::npos && got.find("hello") != std::string::npos) saw200 = true;
+        }
+        CHECK(saw200);
     }
     // HEAD: empty body, Content-Length carried, and the pooled connection
     // stays in sync for the next request (no desync from suppressed body).

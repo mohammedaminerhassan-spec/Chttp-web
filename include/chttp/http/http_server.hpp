@@ -121,6 +121,8 @@ private:
         TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
         std::uint64_t          last_active_ms = 0;
+        std::size_t            hdr_end_cached = 0; // incremental parse: header block end in partial_rx (0 = none)
+        std::size_t            total_len_cached = 0; // expected full request length when hdr_end_cached set
         TcpSocket              sock;
         std::uint32_t          tx_offset      = 0;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
@@ -132,6 +134,7 @@ private:
         bool                   keep_alive     = true;
         bool                   ws_awaiting_pong = false;
         bool                   read_paused    = false; // backpressure: pending_tx too large, stop reading/processing
+        bool                   expect_continue_sent = false; // 100-continue already answered for current request
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
         bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn

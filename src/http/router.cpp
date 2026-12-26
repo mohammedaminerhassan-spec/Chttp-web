@@ -257,36 +257,48 @@ const RouteEntry* Router::match_entry(HttpMethod method, std::string_view path,
     const auto idx = static_cast<std::size_t>(method);
     if (CHTTP_UNLIKELY(method == HttpMethod::UNKNOWN || idx >= kMethodCount)) return nullptr;
 
-    const auto& table = tables_[idx];
+    auto lookup = [&](HttpMethod m) -> const RouteEntry* {
+        const auto& table = tables_[static_cast<std::size_t>(m)];
 
-    // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot.
-    // One thread_local struct = one TLS base access instead of one per variable.
-    if (CHTTP_LIKELY(!table.static_routes.empty())) {
-        struct TlCache {
-            std::uint64_t       router_id = 0;
-            HttpMethod          method    = HttpMethod::UNKNOWN;
-            std::string_view    path{};
-            const RouteEntry*   entry     = nullptr;
-        };
-        thread_local TlCache tl;
+        // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot.
+        // One thread_local struct = one TLS base access instead of one per variable.
+        if (CHTTP_LIKELY(!table.static_routes.empty())) {
+            struct TlCache {
+                std::uint64_t       router_id = 0;
+                HttpMethod          method    = HttpMethod::UNKNOWN;
+                std::string_view    path{};
+                const RouteEntry*   entry     = nullptr;
+            };
+            thread_local TlCache tl;
 
-        if (CHTTP_LIKELY(tl.router_id == id_ && tl.method == method && tl.path == path && tl.entry != nullptr)) {
-            return tl.entry;
+            if (CHTTP_LIKELY(tl.router_id == id_ && tl.method == m && tl.path == path && tl.entry != nullptr)) {
+                return tl.entry;
+            }
+
+            auto it = table.static_routes.find(path);
+            if (it != table.static_routes.end()) {
+                tl.router_id = id_;
+                tl.method    = m;
+                tl.path      = it->first;
+                tl.entry     = &it->second;
+                return &it->second;
+            }
         }
 
-        auto it = table.static_routes.find(path);
-        if (it != table.static_routes.end()) {
-            tl.router_id = id_;
-            tl.method    = method;
-            tl.path      = it->first;
-            tl.entry     = &it->second;
-            return &it->second;
-        }
+        if (table.root.children.empty()) return nullptr;
+        const RouteEntry* out = nullptr;
+        return match_node(table.root, path, out_params, out) ? out : nullptr;
+    };
+
+    const RouteEntry* entry = lookup(method);
+    // RFC 9110 §9.3.2: HEAD is identical to GET except no body is sent
+    // (the server suppresses it). Fall back to the GET route when no
+    // explicit HEAD handler exists.
+    if (entry == nullptr && method == HttpMethod::HEAD) {
+        out_params.clear();
+        entry = lookup(HttpMethod::GET);
     }
-
-    if (table.root.children.empty()) return nullptr;
-    const RouteEntry* out = nullptr;
-    return match_node(table.root, path, out_params, out) ? out : nullptr;
+    return entry;
 }
 
 const RouteHandler* Router::match(HttpMethod method, std::string_view path,
