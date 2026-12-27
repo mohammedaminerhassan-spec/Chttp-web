@@ -23,7 +23,6 @@ fn create_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 }
 
 async fn handle(mut stream: TcpStream) {
-    let _ = stream.set_nodelay(true);
     let mut read_buf = vec![0u8; 16384];
     let mut acc = Vec::with_capacity(16384);
     let mut out = Vec::with_capacity(32768);
@@ -76,7 +75,7 @@ fn main() {
             let rt = Runtime::new().expect("compio runtime");
             rt.block_on(async move {
                 let std_listener = create_listener(addr).expect("bind");
-                let listener = TcpListener::from_std(std_listener).expect("listener");
+                let listener = TcpListener::from(std_listener);
                 loop {
                     if let Ok((stream, _)) = listener.accept().await {
                         compio::runtime::spawn(handle(stream)).detach();

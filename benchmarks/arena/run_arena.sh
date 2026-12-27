@@ -13,8 +13,7 @@ mkdir -p "${SCRIPT_DIR}/results"
 
 # List of frameworks: "Display Name|binary_path|extra_env"
 FRAMEWORKS=(
-  "Chttp-web (epoll)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
-  "Chttp-web (io_uring)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=1"
+  "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
   "Ultrantor (drogon-web)|${SCRIPT_DIR}/ultrantor/build/bench_ultrantor|"

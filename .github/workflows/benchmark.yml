@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
             libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
-            liburing-dev libargon2-dev wrk nginx
+            liburing-dev libargon2-dev libprotobuf-dev wrk nginx
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,7 +66,7 @@ jobs:
         continue-on-error: true
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: '0.15.1'
+          version: 'master'
 
       - name: Setup Nim toolchain
         continue-on-error: true
@@ -221,9 +221,11 @@ jobs:
               const httpz = b.dependency("httpz", .{ .target = target, .optimize = optimize });
               const exe = b.addExecutable(.{
                   .name = "bench_httpzig",
-                  .root_source_file = b.path("src/main.zig"),
-                  .target = target,
-                  .optimize = optimize,
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("src/main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                  }),
               });
               exe.root_module.addImport("httpz", httpz.module("httpz"));
               b.installArtifact(exe);

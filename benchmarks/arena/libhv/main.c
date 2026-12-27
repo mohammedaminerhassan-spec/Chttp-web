@@ -28,7 +28,7 @@ int main(void) {
 
     http_server_t server;
     memset(&server, 0, sizeof(server));
-    server.host = "127.0.0.1";
+    strncpy(server.host, "127.0.0.1", sizeof(server.host) - 1);
     server.port = port;
     server.service = &router;
     server.worker_processes = 0;
