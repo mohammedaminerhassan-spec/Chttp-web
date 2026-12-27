@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
             libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev \
-            libc-ares-dev liburing-dev wrk
+            libc-ares-dev liburing-dev wrk nginx
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -149,9 +149,14 @@ jobs:
         run: |
           dotnet publish benchmarks/arena/kestrel/bench_kestrel.csproj -c Release -o benchmarks/arena/kestrel/out
 
-      - name: Prepare Bun runner
+      - name: Prepare Bun & nginx runners
         run: |
-          chmod +x benchmarks/arena/bun/run_bun.sh
+          chmod +x benchmarks/arena/bun/run_bun.sh benchmarks/arena/nginx/run_nginx.sh
+
+      - name: Build xitca-web (Rust)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/xitca/Cargo.toml
 
       - name: Build may_minihttp (Rust)
         continue-on-error: true

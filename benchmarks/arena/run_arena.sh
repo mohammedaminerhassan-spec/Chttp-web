@@ -16,11 +16,13 @@ FRAMEWORKS=(
   "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Lwan (C)|${SCRIPT_DIR}/lwan/build/bench_lwan|"
+  "nginx (C)|${SCRIPT_DIR}/nginx/run_nginx.sh|"
   "facil.io (C)|${SCRIPT_DIR}/facilio/build/bench_facilio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
   "fasthttp (Go)|${SCRIPT_DIR}/fasthttp/bench_fasthttp|"
   "Kestrel (.NET 8)|${SCRIPT_DIR}/kestrel/out/bench_kestrel|"
   "Bun (JS)|${SCRIPT_DIR}/bun/run_bun.sh|"
+  "xitca-web (Rust)|${SCRIPT_DIR}/xitca/target/release/bench_xitca|"
   "may_minihttp (Rust)|${SCRIPT_DIR}/may_minihttp/target/release/bench_may_minihttp|"
   "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
   "ntex (Rust)|${SCRIPT_DIR}/ntex/target/release/bench_ntex|"
@@ -140,6 +142,100 @@ for entry in "${FRAMEWORKS[@]}"; do
   run_one "${name}" "${bin}" "$((PORT_BASE + idx))" "${extra_env}"
   idx=$((idx + 1))
 done
+
+# Post-process SUMMARY_FILE with TechEmpower-style 🥇/🥈/🥉 podium medals per column.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "${SUMMARY_FILE}" <<'PY'
+import re, sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+def parse_lat_us(s):
+    m = re.match(r"^\s*([0-9.]+)\s*(ns|us|ms|s)\s*$", s)
+    if not m:
+        return None
+    v, u = float(m.group(1)), m.group(2)
+    return v * {"ns": 1e-3, "us": 1.0, "ms": 1e3, "s": 1e6}[u]
+
+def parse_num(s):
+    m = re.match(r"^\s*([0-9.]+)", s)
+    return float(m.group(1)) if m else None
+
+# Column spec: (col_index_in_row, label, lower_is_better, parser)
+COLS = [
+    (1, "Plaintext RPS", False, parse_num),
+    (2, "Plaintext Avg Latency", True, parse_lat_us),
+    (3, "Pipelined x16 RPS", False, parse_num),
+    (4, "JSON RPS", False, parse_num),
+    (5, "Idle RSS", True, parse_num),
+    (6, "Peak RSS", True, parse_num),
+]
+MEDALS = ["🥇", "🥈", "🥉"]
+
+header_end = -1
+rows = []
+for i, ln in enumerate(lines):
+    if ln.startswith("|---|"):
+        header_end = i
+        continue
+    if header_end >= 0 and ln.startswith("|"):
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if len(cells) == 7:
+            rows.append([i, cells])
+
+if rows:
+    medal_cells = {(ri, ci): "" for ri in range(len(rows)) for ci, *_ in COLS}
+    podium = []
+    tally = {}
+    for ci, label, lower_better, parser in COLS:
+        scored = []
+        for ri, (_, cells) in enumerate(rows):
+            if "skipped" in cells[1] or "failed" in cells[1]:
+                continue
+            val = parser(cells[ci])
+            if val is not None and val > 0:
+                scored.append((val, ri, cells[0].replace("**", ""), cells[ci]))
+        scored.sort(key=lambda x: x[0], reverse=not lower_better)
+        top3 = scored[:3]
+        podium.append((label, top3))
+        for rank, (_, ri, name, _) in enumerate(top3):
+            medal_cells[(ri, ci)] = MEDALS[rank] + " "
+            t = tally.setdefault(name, [0, 0, 0])
+            t[rank] += 1
+
+    for ri, (line_idx, cells) in enumerate(rows):
+        for ci, *_ in COLS:
+            m = medal_cells.get((ri, ci), "")
+            if m:
+                cells[ci] = f"{m}{cells[ci]}"
+        lines[line_idx] = "| " + " | ".join(cells) + " |"
+
+    lines.append("")
+    lines.append("## 🏆 Podium Summary (Top 3 per Metric)")
+    lines.append("")
+    lines.append("| Metric | 🥇 1st | 🥈 2nd | 🥉 3rd |")
+    lines.append("|---|---|---|---|")
+    for label, top3 in podium:
+        cols = [f"**{n}** (`{v}`)" for _, _, n, v in top3]
+        while len(cols) < 3:
+            cols.append("-")
+        lines.append(f"| **{label}** | {cols[0]} | {cols[1]} | {cols[2]} |")
+
+    if tally:
+        lines.append("")
+        lines.append("### 🎖️ Overall Medal Count")
+        lines.append("")
+        lines.append("| Framework | 🥇 | 🥈 | 🥉 | Total |")
+        lines.append("|---|---:|---:|---:|---:|")
+        for name, (g, s, b) in sorted(tally.items(), key=lambda kv: (-kv[1][0], -kv[1][1], -kv[1][2], kv[0])):
+            lines.append(f"| **{name}** | {g} | {s} | {b} | {g+s+b} |")
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+PY
+fi
 
 echo ""
 echo "========================================"
