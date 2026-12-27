@@ -40,7 +40,7 @@ jobs:
 
   arena:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -51,8 +51,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
-            libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev \
-            libc-ares-dev liburing-dev libboost-dev wrk nginx
+            libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
+            liburing-dev wrk nginx
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -62,34 +62,24 @@ jobs:
         with:
           go-version: '1.23'
 
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+      - name: Setup Zig toolchain
+        continue-on-error: true
+        uses: goto-bus-stop/setup-zig@v2
         with:
-          dotnet-version: '8.0.x'
+          version: '0.14.0'
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Java 21 (for Vert.x)
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Setup Node.js (for Fastify)
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
+      - name: Setup Nim toolchain
+        continue-on-error: true
+        run: |
+          curl -fsSL https://nim-lang.org/choosenim/init.sh | sh -s -- -y
+          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
 
       - name: Build Chttp-web (clang++ PGO train + static)
         run: |
           set -e
-          # clang++ everywhere; fully static glibc binary for low Idle RSS.
           CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
             -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
           cmake --build benchmarks/arena/chttp/build --parallel
-          # Train on representative load; bench_chttp exits gracefully on
-          # SIGTERM (start_async + stop) so the .profraw profile is flushed.
           LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS=4 \
             ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
           pid=$!
@@ -102,7 +92,6 @@ jobs:
           wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
-          # Merge profile; fall back to a plain optimized build if unavailable.
           PGO=
           PROFDATA_ARGS=""
           PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1)
@@ -139,136 +128,6 @@ jobs:
             benchmarks/arena/deps/uWebSockets/uSockets/uSockets.a \
             -pthread -o benchmarks/arena/uwebsockets/build/bench_uws
 
-      - name: Build facil.io (C)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/deps benchmarks/arena/facilio/build
-          git clone --depth 1 --branch 0.7.x https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
-          FIO_DIR=benchmarks/arena/deps/facil.io/lib/facil
-          clang -O3 -DNDEBUG -std=c11 -w \
-            -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" \
-            -I"${FIO_DIR}/http/parsers" -I"${FIO_DIR}/cli" \
-            -I"${FIO_DIR}/redis" -I"${FIO_DIR}/tls" \
-            $(find "${FIO_DIR}" -name '*.c' ! -name '*tls*' ! -name '*openssl*' ! -path '*/legacy/*') \
-            benchmarks/arena/facilio/main.c \
-            -pthread -lm -o benchmarks/arena/facilio/build/bench_facilio
-
-      - name: Build Lwan (C)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/deps benchmarks/arena/lwan/build
-          git clone --depth 1 https://github.com/lpereira/lwan.git benchmarks/arena/deps/lwan
-          cmake -S benchmarks/arena/deps/lwan -B benchmarks/arena/deps/lwan/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build benchmarks/arena/deps/lwan/build --target lwan-static --parallel
-          clang -O3 -DNDEBUG -w \
-            -Ibenchmarks/arena/deps/lwan/src/lib \
-            -Ibenchmarks/arena/deps/lwan/build/src/lib \
-            benchmarks/arena/lwan/main.c \
-            -Wl,--whole-archive benchmarks/arena/deps/lwan/build/src/lib/liblwan.a -Wl,--no-whole-archive \
-            -pthread -lz -lzstd -lm -o benchmarks/arena/lwan/build/bench_lwan
-
-      - name: Build fasthttp (Go)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/fasthttp && go mod tidy && go build -o bench_fasthttp .)
-
-      - name: Build gnet (Go)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
-
-      - name: Build ASP.NET Core Kestrel (.NET 8)
-        continue-on-error: true
-        run: |
-          dotnet publish benchmarks/arena/kestrel/bench_kestrel.csproj -c Release -o benchmarks/arena/kestrel/out
-
-      - name: Build Vert.x (Java 21)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/vertx && mvn -B -q -DskipTests package)
-          chmod +x benchmarks/arena/vertx/run_vertx.sh
-
-      - name: Build Netty (Java 21)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/netty && mvn -B -q -DskipTests package)
-          chmod +x benchmarks/arena/netty/run_netty.sh
-
-      - name: Build monoio (Rust io_uring)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/monoio/Cargo.toml
-
-      - name: Build Boost.Beast (C++)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/beast/build
-          clang++ -O3 -DNDEBUG -std=c++20 -pthread \
-            benchmarks/arena/beast/main.cpp \
-            -o benchmarks/arena/beast/build/bench_beast
-
-      - name: Build H2O (C, from source)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/deps
-          git clone --depth 1 https://github.com/h2o/h2o.git benchmarks/arena/deps/h2o
-          cmake -S benchmarks/arena/deps/h2o -B benchmarks/arena/deps/h2o/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release -DWITH_MRUBY=OFF -DWITH_BUNDLED_SSL=OFF
-          cmake --build benchmarks/arena/deps/h2o/build --target h2o --parallel
-          sudo cp benchmarks/arena/deps/h2o/build/h2o /usr/local/bin/h2o
-
-      - name: Install Fastify (Node.js)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/fastify && npm install --omit=dev --silent)
-          chmod +x benchmarks/arena/fastify/run_fastify.sh
-
-      - name: Prepare Bun, nginx & H2O runners
-        run: |
-          chmod +x benchmarks/arena/bun/run_bun.sh benchmarks/arena/nginx/run_nginx.sh benchmarks/arena/h2o/run_h2o.sh
-
-      - name: Build xitca-web (Rust)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/xitca/Cargo.toml
-
-      - name: Build may_minihttp (Rust)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/may_minihttp/Cargo.toml
-
-      - name: Build Actix-web (Rust)
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/actix/Cargo.toml
-
-      - name: Build ntex (Rust)
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/ntex/Cargo.toml
-
-      - name: Build Proa/Axum (Rust)
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/proa/Cargo.toml
-
-      - name: Build Drogon + Trantor (C++)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/deps
-          git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/drogonframework/drogon.git benchmarks/arena/deps/drogon
-          # -w below: silence upstream Drogon warnings (e.g. deprecated
-          # CT_APPLICATION_X_JAVASCRIPT) — third-party code, not ours.
-          cmake -S benchmarks/arena/deps/drogon -B benchmarks/arena/deps/drogon/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
-            -DCMAKE_CXX_FLAGS="-w" \
-            -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build benchmarks/arena/deps/drogon/build --parallel
-          sudo cmake --install benchmarks/arena/deps/drogon/build
-          cmake -S benchmarks/arena/drogon -B benchmarks/arena/drogon/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build benchmarks/arena/drogon/build --parallel
-
       - name: Build Cinatra (C++20)
         continue-on-error: true
         run: |
@@ -278,6 +137,111 @@ jobs:
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCINATRA_DIR="${PWD}/benchmarks/arena/deps/cinatra"
           cmake --build benchmarks/arena/cinatra/build --parallel
+
+      - name: Build Ultrantor (drogon-web)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/mohammedaminerhassan-spec/drogon-web.git benchmarks/arena/deps/drogon-web
+          cmake -S benchmarks/arena/deps/drogon-web -B benchmarks/arena/deps/drogon-web/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
+            -DCMAKE_CXX_FLAGS="-w" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local
+          cmake --build benchmarks/arena/deps/drogon-web/build --parallel
+          sudo cmake --install benchmarks/arena/deps/drogon-web/build
+          cmake -S benchmarks/arena/ultrantor -B benchmarks/arena/ultrantor/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build benchmarks/arena/ultrantor/build --parallel
+
+      - name: Build libhv (C)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps benchmarks/arena/libhv/build
+          git clone --depth 1 https://github.com/ithewei/libhv.git benchmarks/arena/deps/libhv
+          cmake -S benchmarks/arena/deps/libhv -B benchmarks/arena/deps/libhv/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF -DBUILD_UNITTEST=OFF -DBUILD_SHARED=OFF -DBUILD_STATIC=ON
+          cmake --build benchmarks/arena/deps/libhv/build --parallel
+          clang++ -O3 -DNDEBUG -w \
+            -Ibenchmarks/arena/deps/libhv/include \
+            -Ibenchmarks/arena/deps/libhv/build/include \
+            benchmarks/arena/libhv/main.c \
+            benchmarks/arena/deps/libhv/build/lib/libhv_static.a \
+            -pthread -o benchmarks/arena/libhv/build/bench_libhv
+
+      - name: Build monoio (Rust io_uring)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/monoio/Cargo.toml
+
+      - name: Build xitca-web (Rust)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/xitca/Cargo.toml
+
+      - name: Build compio (Rust io_uring)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/compio/Cargo.toml
+
+      - name: Build gnet (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
+
+      - name: Build nbio (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/nbio && go mod tidy && go build -o bench_nbio .)
+
+      - name: Build http.zig (Zig)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/httpzig/zig-out/bin
+          git clone --depth 1 https://github.com/karlseguin/http.zig.git benchmarks/arena/deps/http.zig
+          (cd benchmarks/arena/httpzig && zig init -m >/dev/null 2>&1 || true)
+          (cd benchmarks/arena/deps/http.zig && zig build -Doptimize=ReleaseFast) || true
+          cat > benchmarks/arena/httpzig/build.zig.zon <<'ZON'
+          .{
+              .name = .bench_httpzig,
+              .version = "0.1.0",
+              .paths = .{ "build.zig", "build.zig.zon", "src" },
+              .dependencies = .{
+                  .httpz = .{ .path = "../deps/http.zig" },
+              },
+          }
+          ZON
+          cat > benchmarks/arena/httpzig/build.zig <<'ZIG'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const httpz = b.dependency("httpz", .{ .target = target, .optimize = optimize });
+              const exe = b.addExecutable(.{
+                  .name = "bench_httpzig",
+                  .root_source_file = b.path("src/main.zig"),
+                  .target = target,
+                  .optimize = optimize,
+              });
+              exe.root_module.addImport("httpz", httpz.module("httpz"));
+              b.installArtifact(exe);
+          }
+          ZIG
+          (cd benchmarks/arena/httpzig && zig build -Doptimize=ReleaseFast)
+
+      - name: Build HttpBeast (Nim)
+        continue-on-error: true
+        run: |
+          export PATH="$HOME/.nimble/bin:$PATH"
+          nimble install -y httpbeast
+          nim c -d:release -d:danger --threads:on --opt:speed \
+            -o:benchmarks/arena/httpbeast/bench_httpbeast \
+            benchmarks/arena/httpbeast/bench_httpbeast.nim
+
+      - name: Prepare nginx runner
+        run: |
+          chmod +x benchmarks/arena/nginx/run_nginx.sh
 
       - name: Run Benchmark Arena
         env:

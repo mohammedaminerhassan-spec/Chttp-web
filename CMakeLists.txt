@@ -90,6 +90,17 @@ add_library(chttp STATIC
     src/ws/ws_client.cpp
 )
 
+# Runtime-dispatched AVX-512 kernels (Linux x86-64 only): compiled in their
+# own TU with -mavx512f -mavx512bw and gated behind cpu_has_avx512() at runtime,
+# so the rest of the library stays portable at x86-64-v3 while Xeon / Zen 4+
+# servers automatically get 64-byte vectors for large scans and WS unmasking.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_sources(chttp PRIVATE src/core/simd512.cpp)
+    set_source_files_properties(src/core/simd512.cpp PROPERTIES
+        COMPILE_OPTIONS "-mavx512f;-mavx512bw")
+    target_compile_definitions(chttp PUBLIC CHTTP_HAS_AVX512_DISPATCH=1)
+endif()
+
 target_include_directories(chttp PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )

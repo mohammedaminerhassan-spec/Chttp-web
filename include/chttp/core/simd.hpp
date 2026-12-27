@@ -37,10 +37,25 @@ CHTTP_FORCE_INLINE bool neon_any_set(const std::uint8_t tmp[16]) noexcept {
 
 namespace chttp::simd {
 
+#if defined(CHTTP_HAS_AVX512_DISPATCH)
+[[nodiscard]] bool cpu_has_avx512() noexcept;
+extern const bool g_avx512_available;
+[[nodiscard]] const char* find_byte_avx512(const char* ptr, std::size_t len, char target) noexcept;
+[[nodiscard]] bool has_either_byte_avx512(const char* ptr, std::size_t len, char a, char b) noexcept;
+void ws_xor_mask_avx512(std::uint8_t* data, std::size_t len, const std::uint8_t mask[4]) noexcept;
+
+[[nodiscard]] CHTTP_FORCE_INLINE bool avx512_enabled() noexcept {
+    return g_avx512_available;
+}
+#endif
+
 // ============================================================================
-// Fast SIMD Byte Search (AVX2 -> SSE2 -> memchr fallback)
+// Fast SIMD Byte Search (AVX-512 runtime -> AVX2 -> SSE2 -> memchr fallback)
 // ============================================================================
 [[nodiscard]] CHTTP_FORCE_INLINE const char* find_byte(const char* ptr, std::size_t len, char target) noexcept {
+#if defined(CHTTP_HAS_AVX512_DISPATCH)
+    if (len >= 64 && avx512_enabled()) return find_byte_avx512(ptr, len, target);
+#endif
     std::size_t i = 0;
 #if defined(__AVX2__)
     if (CHTTP_LIKELY(len >= 32)) {
@@ -108,6 +123,9 @@ namespace chttp::simd {
 
 // Single-pass search for either of two bytes (e.g. '\n' or '\0' in HTTP header values).
 [[nodiscard]] CHTTP_FORCE_INLINE bool has_either_byte(const char* ptr, std::size_t len, char a, char b) noexcept {
+#if defined(CHTTP_HAS_AVX512_DISPATCH)
+    if (len >= 64 && avx512_enabled()) return has_either_byte_avx512(ptr, len, a, b);
+#endif
     std::size_t i = 0;
 #if defined(__AVX2__)
     if (CHTTP_LIKELY(len >= 32)) {
@@ -281,6 +299,12 @@ CHTTP_FORCE_INLINE void to_lower_inplace(char* data, std::size_t len) noexcept {
 // Runs at 20-40+ GB/s on AVX2 CPUs!
 // ============================================================================
 CHTTP_FORCE_INLINE void ws_xor_mask(std::uint8_t* data, std::size_t len, const std::uint8_t mask[4]) noexcept {
+#if defined(CHTTP_HAS_AVX512_DISPATCH)
+    if (len >= 64 && avx512_enabled()) {
+        ws_xor_mask_avx512(data, len, mask);
+        return;
+    }
+#endif
     std::uint32_t m32 = 0;
     std::memcpy(&m32, mask, 4);
     std::size_t i = 0;

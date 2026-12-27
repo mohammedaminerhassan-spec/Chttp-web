@@ -2061,7 +2061,15 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                 if (had_events && cfg_.epoll_spin_iters > 0) {
                     for (int s = 0; s < cfg_.epoll_spin_iters; ++s) {
                         if (::io_uring_peek_cqe(&ring, &cqe) == 0) break;
-                        ::sched_yield();
+                        if (s + 1 == cfg_.epoll_spin_iters) {
+                            ::sched_yield();
+                        } else if (s >= 4) {
+#if defined(__x86_64__)
+                            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                            __asm__ volatile("yield" ::: "memory");
+#endif
+                        }
                     }
                 }
                 if (!cqe && ::io_uring_wait_cqe_nr(&ring, &cqe, 1) != 0) continue;
@@ -2264,6 +2272,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         had_events = data_cqes > 0;
         if (data_cqes <= 0 || (++w->poll_tick & 63u) == 0) {
             w->now_ms = steady_now_ms();
+            w->loop.timers().tick(w->now_ms);
             if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
                 w->last_date_ms = w->now_ms;
                 DateCache::refresh();
@@ -2275,7 +2284,6 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
         w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
         w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
-        w->loop.timers().tick(w->now_ms);
     }
 
     for (std::size_t i = u.pending_accept_head; i < u.pending_accept_fds.size(); ++i) {
