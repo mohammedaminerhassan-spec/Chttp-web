@@ -51,8 +51,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
-            libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
-            liburing-dev libargon2-dev libprotobuf-dev libnghttp2-dev wrk
+            libssl-dev liburing-dev wrk
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -73,27 +72,25 @@ jobs:
           set -e
           MUSL_OK=0
           if command -v zig >/dev/null 2>&1; then
-            printf '#!/usr/bin/env bash\nexec zig cc -target x86_64-linux-musl "$@"\n' > /tmp/zig-cc
-            printf '#!/usr/bin/env bash\nexec zig c++ -target x86_64-linux-musl "$@"\n' > /tmp/zig-cxx
-            printf '#!/usr/bin/env bash\nexec zig ar "$@"\n' > /tmp/zig-ar
-            printf '#!/usr/bin/env bash\nexec zig ranlib "$@"\n' > /tmp/zig-ranlib
-            chmod +x /tmp/zig-cc /tmp/zig-cxx /tmp/zig-ar /tmp/zig-ranlib
-            for LTO_MODE in ON OFF; do
-              echo "==> Trying static musl build via zig c++ (CHTTP_ENABLE_LTO=${LTO_MODE})"
-              rm -rf benchmarks/arena/chttp/build
-              if cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-                -G Ninja -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_C_COMPILER=/tmp/zig-cc \
-                -DCMAKE_CXX_COMPILER=/tmp/zig-cxx \
-                -DCMAKE_AR=/tmp/zig-ar \
-                -DCMAKE_RANLIB=/tmp/zig-ranlib \
-                -DCMAKE_C_FLAGS="-march=x86-64-v3" \
-                -DCMAKE_CXX_FLAGS="-march=x86-64-v3" \
-                -DCHTTP_NATIVE_ARCH=OFF \
-                -DCHTTP_ENABLE_LTO="${LTO_MODE}" \
-                -DCHTTP_ENABLE_URING=OFF \
-                -DCHTTP_STATIC_MUSL=ON && \
-                cmake --build benchmarks/arena/chttp/build --parallel; then
+            echo "==> Building static musl binary directly with zig c++ (x86_64-linux-musl)"
+            mkdir -p benchmarks/arena/chttp/build /tmp/chttp_musl
+            rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
+            COMMON_FLAGS="-O3 -march=x86-64-v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
+            CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
+            if (
+              zig cc -target x86_64-linux-musl -O3 -march=x86-64-v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o &
+              zig c++ -target x86_64-linux-musl ${CXX_FLAGS} -c third_party/simdjson/simdjson.cpp -o /tmp/chttp_musl/simdjson.o &
+              zig c++ -target x86_64-linux-musl -std=c++20 -O3 -mavx512f -mavx512bw -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o &
+              for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
+                obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
+                zig c++ -target x86_64-linux-musl ${CXX_FLAGS} -c "$f" -o "$obj" &
+              done
+              wait
+              zig c++ -target x86_64-linux-musl -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build/bench_chttp
+            ) 2>&1 | tee /tmp/musl_build.log; then
+              if [ -x benchmarks/arena/chttp/build/bench_chttp ]; then
+                file benchmarks/arena/chttp/build/bench_chttp || true
+                ls -lh benchmarks/arena/chttp/build/bench_chttp || true
                 PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
                 spid=$!
                 for _ in $(seq 1 30); do
@@ -106,14 +103,15 @@ jobs:
                   sleep 0.1
                 done
                 if [ "$MUSL_OK" = "1" ]; then
-                  echo "==> musl smoke test PASSED (VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
+                  echo "==> musl smoke test PASSED (Idle VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
                 fi
                 kill "$spid" 2>/dev/null || true
                 wait "$spid" 2>/dev/null || true
-                if [ "$MUSL_OK" = "1" ]; then break; fi
               fi
-              echo "::warning::musl build failed with CHTTP_ENABLE_LTO=${LTO_MODE}"
-            done
+            else
+              ERR_LINE="$(grep -E 'error:|undefined symbol' /tmp/musl_build.log | head -n 1 || true)"
+              echo "::warning::Direct zig musl build failed: ${ERR_LINE:-see log}"
+            fi
           fi
           if [ "$MUSL_OK" = "1" ]; then
             echo "Built Chttp-web with static musl + libc++ (minimal RSS)"
@@ -182,34 +180,10 @@ jobs:
             -DCINATRA_DIR="${PWD}/benchmarks/arena/deps/cinatra"
           cmake --build benchmarks/arena/cinatra/build --parallel
 
-      - name: Build Ultrantor (drogon-web)
+      - name: Build Actix-web (Rust)
         continue-on-error: true
         run: |
-          mkdir -p benchmarks/arena/deps
-          git clone --depth 1 --recurse-submodules --shallow-submodules \
-            https://github.com/mohammedaminerhassan-spec/drogon-web.git benchmarks/arena/deps/drogon-web
-          cmake -S benchmarks/arena/deps/drogon-web -B benchmarks/arena/deps/drogon-web/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_CTL=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
-            -DCMAKE_CXX_FLAGS="-w" \
-            -DCMAKE_INSTALL_PREFIX=/usr/local
-          cmake --build benchmarks/arena/deps/drogon-web/build --parallel
-          sudo cmake --install benchmarks/arena/deps/drogon-web/build
-          # Work around unquoted empty @..._FOUND@ expansions in DrogonConfig.cmake (e.g. "if( AND 1)")
-          sudo python3 - <<'PY'
-          import re
-          p = "/usr/local/lib/cmake/Drogon/DrogonConfig.cmake"
-          with open(p, "r", encoding="utf-8") as f:
-              s = f.read()
-          s = re.sub(r"if\(\s*AND\s+", "if(0 AND ", s)
-          s = re.sub(r"\s+AND\s*\)", " AND 0)", s)
-          s = re.sub(r"if\(\s*\)", "if(0)", s)
-          with open(p, "w", encoding="utf-8") as f:
-              f.write(s)
-          PY
-          cmake -S benchmarks/arena/ultrantor -B benchmarks/arena/ultrantor/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build benchmarks/arena/ultrantor/build --parallel
+          cargo build --release --manifest-path benchmarks/arena/actix/Cargo.toml
 
       - name: Build monoio (Rust io_uring)
         continue-on-error: true

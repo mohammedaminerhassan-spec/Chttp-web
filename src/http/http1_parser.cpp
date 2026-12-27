@@ -354,18 +354,25 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         // Reject obs-fold (leading SP/HTAB) per RFC 9112 §5.2
         if (CHTTP_UNLIKELY(p[0] == ' ' || p[0] == '\t')) return ParseResult::Error;
 
-        const HeaderLineScan scan = scan_header_line(p, end);
-        if (CHTTP_UNLIKELY(scan.bad)) return ParseResult::Error; // bare LF/NUL before CR
-        const char* nl = scan.cr;
-        if (CHTTP_UNLIKELY(!nl)) {
-            return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
-        }
-        if (CHTTP_UNLIKELY(nl + 1 >= end)) return ParseResult::Incomplete;
-        if (CHTTP_UNLIKELY(nl[1] != '\n')) return ParseResult::Error;
-
-        // Ultra-fast path for "Host: ..." (present in virtually every HTTP/1.1 request).
-        // `nl` is the first '\r' from `p`, so the header value is guaranteed CR-free.
-        if (CHTTP_LIKELY(nl - p >= 5 && is_host_colon(p))) {
+        // Ultra-fast single-pass "Host: <val>\r\n" inline scan: skips the
+        // generic SSE2/SWAR header scanner + colon lookup when the line is
+        // "Host:" (present in virtually every HTTP/1.1 request).
+        if (CHTTP_LIKELY(end - p >= 7 && is_host_colon(p))) {
+            const char* vp = p + 5;
+            const char* nl = nullptr;
+            bool bad = false;
+            while (vp < end) {
+                const unsigned char ch = static_cast<unsigned char>(*vp);
+                if (ch == '\r') { nl = vp; break; }
+                if (CHTTP_UNLIKELY(ch == '\n' || ch == '\0')) { bad = true; break; }
+                ++vp;
+            }
+            if (CHTTP_UNLIKELY(bad)) return ParseResult::Error;
+            if (CHTTP_UNLIKELY(!nl)) {
+                return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
+            }
+            if (CHTTP_UNLIKELY(nl + 1 >= end)) return ParseResult::Incomplete;
+            if (CHTTP_UNLIKELY(nl[1] != '\n')) return ParseResult::Error;
             const std::string_view value = trim_ows({p + 5, static_cast<std::size_t>(nl - (p + 5))});
             if (CHTTP_UNLIKELY(!out.headers.push_back(Header{{p, 4}, value}))) {
                 return ParseResult::Error;
@@ -374,6 +381,15 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
             p = nl + 2;
             continue;
         }
+
+        const HeaderLineScan scan = scan_header_line(p, end);
+        if (CHTTP_UNLIKELY(scan.bad)) return ParseResult::Error; // bare LF/NUL before CR
+        const char* nl = scan.cr;
+        if (CHTTP_UNLIKELY(!nl)) {
+            return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
+        }
+        if (CHTTP_UNLIKELY(nl + 1 >= end)) return ParseResult::Incomplete;
+        if (CHTTP_UNLIKELY(nl[1] != '\n')) return ParseResult::Error;
 
         const char* colon = scan.colon;
         if (CHTTP_UNLIKELY(!colon)) return ParseResult::Error;

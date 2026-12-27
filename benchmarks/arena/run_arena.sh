@@ -16,7 +16,7 @@ FRAMEWORKS=(
   "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
-  "Ultrantor (drogon-web)|${SCRIPT_DIR}/ultrantor/build/bench_ultrantor|"
+  "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
   "monoio (Rust io_uring)|${SCRIPT_DIR}/monoio/target/release/bench_monoio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
   "http.zig (Zig)|${SCRIPT_DIR}/httpzig/zig-out/bin/bench_httpzig|"
