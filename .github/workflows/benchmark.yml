@@ -66,7 +66,7 @@ jobs:
         continue-on-error: true
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: 'master'
+          version: '0.14.0'
 
       - name: Setup Nim toolchain
         continue-on-error: true
@@ -146,7 +146,7 @@ jobs:
             https://github.com/mohammedaminerhassan-spec/drogon-web.git benchmarks/arena/deps/drogon-web
           cmake -S benchmarks/arena/deps/drogon-web -B benchmarks/arena/deps/drogon-web/build \
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
+            -DBUILD_CTL=OFF -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DBUILD_ORM=OFF \
             -DCMAKE_CXX_FLAGS="-w" \
             -DCMAKE_INSTALL_PREFIX=/usr/local
           cmake --build benchmarks/arena/deps/drogon-web/build --parallel
@@ -199,9 +199,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p benchmarks/arena/httpzig/zig-out/bin
-          git clone --depth 1 https://github.com/karlseguin/http.zig.git benchmarks/arena/deps/http.zig
-          (cd benchmarks/arena/httpzig && zig init -m >/dev/null 2>&1 || true)
-          (cd benchmarks/arena/deps/http.zig && zig build -Doptimize=ReleaseFast) || true
+          git clone --depth 1 --branch zig-0.14 https://github.com/karlseguin/http.zig.git benchmarks/arena/deps/http.zig
           cat > benchmarks/arena/httpzig/build.zig.zon <<'ZON'
           .{
               .name = .bench_httpzig,
@@ -221,11 +219,9 @@ jobs:
               const httpz = b.dependency("httpz", .{ .target = target, .optimize = optimize });
               const exe = b.addExecutable(.{
                   .name = "bench_httpzig",
-                  .root_module = b.createModule(.{
-                      .root_source_file = b.path("src/main.zig"),
-                      .target = target,
-                      .optimize = optimize,
-                  }),
+                  .root_source_file = b.path("src/main.zig"),
+                  .target = target,
+                  .optimize = optimize,
               });
               exe.root_module.addImport("httpz", httpz.module("httpz"));
               b.installArtifact(exe);

@@ -5,7 +5,6 @@ edition = "2021"
 
 [dependencies]
 compio = { version = "0.13", features = ["runtime", "io"] }
-socket2 = { version = "0.5", features = ["all"] }
 
 [profile.release]
 opt-level = 3
