@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
             libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
-            liburing-dev wrk nginx
+            liburing-dev libargon2-dev wrk nginx
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,7 +66,7 @@ jobs:
         continue-on-error: true
         uses: goto-bus-stop/setup-zig@v2
         with:
-          version: '0.14.0'
+          version: '0.15.1'
 
       - name: Setup Nim toolchain
         continue-on-error: true
@@ -167,7 +167,7 @@ jobs:
             -Ibenchmarks/arena/deps/libhv/include \
             -Ibenchmarks/arena/deps/libhv/build/include \
             benchmarks/arena/libhv/main.c \
-            benchmarks/arena/deps/libhv/build/lib/libhv_static.a \
+            benchmarks/arena/deps/libhv/build/lib/libhv.a \
             -pthread -o benchmarks/arena/libhv/build/bench_libhv
 
       - name: Build monoio (Rust io_uring)
@@ -206,6 +206,7 @@ jobs:
           .{
               .name = .bench_httpzig,
               .version = "0.1.0",
+              .fingerprint = 0xf3ed904128b75661,
               .paths = .{ "build.zig", "build.zig.zon", "src" },
               .dependencies = .{
                   .httpz = .{ .path = "../deps/http.zig" },

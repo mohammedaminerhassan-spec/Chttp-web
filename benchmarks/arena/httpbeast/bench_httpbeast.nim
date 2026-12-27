@@ -1,4 +1,4 @@
-import std/[asyncdispatch, os, strutils]
+import std/[asyncdispatch, options, os, strutils]
 import httpbeast
 
 var port = Port(8080)

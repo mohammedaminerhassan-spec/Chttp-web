@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-compio = { version = "0.13", features = ["runtime", "net", "io"] }
+compio = { version = "0.13", features = ["runtime", "io"] }
 socket2 = { version = "0.5", features = ["all"] }
 
 [profile.release]
