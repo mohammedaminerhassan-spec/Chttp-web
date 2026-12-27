@@ -14,6 +14,7 @@ mkdir -p "${SCRIPT_DIR}/results"
 # List of frameworks: "Display Name|binary_path|extra_env"
 FRAMEWORKS=(
   "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
+  "Chttp-web io_uring (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=1"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "facil.io (C)|${SCRIPT_DIR}/facilio/build/bench_facilio|"
   "may_minihttp (Rust)|${SCRIPT_DIR}/may_minihttp/target/release/bench_may_minihttp|"

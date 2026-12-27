@@ -1521,7 +1521,17 @@ bool HttpServer::init_uring(Worker* w) noexcept {
     static_assert(alignof(Connection) >= 8, "io_uring user_data uses low 3 tag bits");
     if (w->uring) return w->uring_mode;
     auto u = std::make_unique<UringState>();
-    if (::io_uring_queue_init(1024, &u->ring, 0) != 0 &&
+    // Prefer modern single-issuer deferred-taskrun flags (Linux 6.1+) to cut
+    // kernel IPI/task_work overhead; fall back gracefully on older kernels.
+    unsigned uring_flags = 0;
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+    uring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+  #if defined(IORING_SETUP_COOP_TASKRUN)
+    uring_flags |= IORING_SETUP_COOP_TASKRUN;
+  #endif
+#endif
+    if ((uring_flags == 0 || ::io_uring_queue_init(1024, &u->ring, uring_flags) != 0) &&
+        ::io_uring_queue_init(1024, &u->ring, 0) != 0 &&
         ::io_uring_queue_init(512, &u->ring, 0) != 0) {
         return false;
     }
