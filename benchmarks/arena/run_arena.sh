@@ -17,15 +17,9 @@ FRAMEWORKS=(
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
   "Ultrantor (drogon-web)|${SCRIPT_DIR}/ultrantor/build/bench_ultrantor|"
-  "nginx (C)|${SCRIPT_DIR}/nginx/run_nginx.sh|"
-  "libhv (C)|${SCRIPT_DIR}/libhv/build/bench_libhv|"
   "monoio (Rust io_uring)|${SCRIPT_DIR}/monoio/target/release/bench_monoio|"
-  "xitca-web (Rust)|${SCRIPT_DIR}/xitca/target/release/bench_xitca|"
-  "compio (Rust io_uring)|${SCRIPT_DIR}/compio/target/release/bench_compio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
-  "nbio (Go)|${SCRIPT_DIR}/nbio/bench_nbio|"
   "http.zig (Zig)|${SCRIPT_DIR}/httpzig/zig-out/bin/bench_httpzig|"
-  "HttpBeast (Nim)|${SCRIPT_DIR}/httpbeast/bench_httpbeast|"
 )
 
 get_rss_kb() {

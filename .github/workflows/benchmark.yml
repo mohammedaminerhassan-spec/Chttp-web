@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl pkg-config clang llvm \
             libssl-dev zlib1g-dev uuid-dev libjsoncpp-dev libc-ares-dev \
-            liburing-dev libargon2-dev libprotobuf-dev libnghttp2-dev wrk nginx
+            liburing-dev libargon2-dev libprotobuf-dev libnghttp2-dev wrk
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -67,12 +67,6 @@ jobs:
         uses: goto-bus-stop/setup-zig@v2
         with:
           version: '0.14.0'
-
-      - name: Setup Nim toolchain
-        continue-on-error: true
-        run: |
-          curl -fsSL https://nim-lang.org/choosenim/init.sh | sh -s -- -y
-          echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
 
       - name: Build Chttp-web (static musl for minimal RSS, fallback to clang++ PGO)
         run: |
@@ -208,45 +202,15 @@ jobs:
             -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build benchmarks/arena/ultrantor/build --parallel
 
-      - name: Build libhv (C)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/deps benchmarks/arena/libhv/build
-          git clone --depth 1 https://github.com/ithewei/libhv.git benchmarks/arena/deps/libhv
-          cmake -S benchmarks/arena/deps/libhv -B benchmarks/arena/deps/libhv/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF -DBUILD_UNITTEST=OFF -DBUILD_SHARED=OFF -DBUILD_STATIC=ON
-          cmake --build benchmarks/arena/deps/libhv/build --parallel
-          clang++ -O3 -DNDEBUG -w \
-            -Ibenchmarks/arena/deps/libhv/include \
-            -Ibenchmarks/arena/deps/libhv/build/include \
-            benchmarks/arena/libhv/main.c \
-            benchmarks/arena/deps/libhv/build/lib/libhv.a \
-            -pthread -o benchmarks/arena/libhv/build/bench_libhv
-
       - name: Build monoio (Rust io_uring)
         continue-on-error: true
         run: |
           cargo build --release --manifest-path benchmarks/arena/monoio/Cargo.toml
 
-      - name: Build xitca-web (Rust)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/xitca/Cargo.toml
-
-      - name: Build compio (Rust io_uring)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/compio/Cargo.toml
-
       - name: Build gnet (Go)
         continue-on-error: true
         run: |
           (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
-
-      - name: Build nbio (Go)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/nbio && go mod tidy && go build -o bench_nbio .)
 
       - name: Build http.zig (Zig)
         continue-on-error: true
@@ -281,19 +245,6 @@ jobs:
           }
           ZIG
           (cd benchmarks/arena/httpzig && zig build -Doptimize=ReleaseFast)
-
-      - name: Build HttpBeast (Nim)
-        continue-on-error: true
-        run: |
-          export PATH="$HOME/.nimble/bin:$PATH"
-          nimble install -y httpbeast
-          nim c -d:release -d:danger --threads:on --opt:speed \
-            -o:benchmarks/arena/httpbeast/bench_httpbeast \
-            benchmarks/arena/httpbeast/bench_httpbeast.nim
-
-      - name: Prepare nginx runner
-        run: |
-          chmod +x benchmarks/arena/nginx/run_nginx.sh
 
       - name: Run Benchmark Arena
         env:

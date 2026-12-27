@@ -114,7 +114,7 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
         for (int s = 0; s < spin_iters_; ++s) {
             n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
             if (n != 0) break;
-            if (s + 1 == spin_iters_) {
+            if (s >= 16) {
                 ::sched_yield();
             } else if (s >= 4) {
                 CHTTP_CPU_PAUSE();
