@@ -131,8 +131,8 @@ jobs:
             -Ibenchmarks/arena/deps/lwan/src/lib \
             -Ibenchmarks/arena/deps/lwan/build/src/lib \
             benchmarks/arena/lwan/main.c \
-            benchmarks/arena/deps/lwan/build/src/lib/liblwan.a \
-            -pthread -lz -lm -o benchmarks/arena/lwan/build/bench_lwan
+            -Wl,--whole-archive benchmarks/arena/deps/lwan/build/src/lib/liblwan.a -Wl,--no-whole-archive \
+            -pthread -lz -lzstd -lm -o benchmarks/arena/lwan/build/bench_lwan
 
       - name: Build fasthttp (Go)
         continue-on-error: true
