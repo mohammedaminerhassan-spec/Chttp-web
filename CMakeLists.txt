@@ -88,6 +88,7 @@ target_include_directories(chttp PUBLIC
 # link chttp. The arena bench CMake also passes -flto (duplicates are harmless).
 if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
+    target_link_options(chttp INTERFACE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     target_compile_options(chttp_simdjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(chttp_yyjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
