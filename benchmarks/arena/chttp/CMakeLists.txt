@@ -32,8 +32,13 @@ endif()
 # from the static binary. -w silences glibc's benign static getaddrinfo
 # linker warning (bfd ld has no --no-warn long form; the numeric fast path
 # in socket.cpp means the fallback is never taken for IP literals).
+option(CHTTP_STATIC_MUSL "Build with musl/lld-compatible static link flags" OFF)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-w>)
+    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-z,noseparate-code>)
+    if(NOT CHTTP_STATIC_MUSL)
+        target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-Wl,-w>)
+    endif()
     if(CHTTP_MINIMAL_RAM)
         target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-Wl,-s>)
     endif()

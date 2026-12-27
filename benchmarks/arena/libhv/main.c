@@ -1,37 +1,30 @@
 #include "hv/HttpServer.h"
-#include <stdlib.h>
-#include <string.h>
+#include <cstdlib>
 
-static int on_plaintext(HttpRequest* req, HttpResponse* resp) {
-    (void)req;
-    resp->content_type = TEXT_PLAIN;
-    return resp->String("Hello, World!");
-}
-
-static int on_json(HttpRequest* req, HttpResponse* resp) {
-    (void)req;
-    resp->content_type = APPLICATION_JSON;
-    return resp->String("{\"message\":\"Hello, World!\"}");
-}
-
-int main(void) {
+int main() {
     int port = 8080;
     int threads = 4;
-    const char* p = getenv("PORT");
-    const char* t = getenv("THREADS");
-    if (p) port = atoi(p);
-    if (t && atoi(t) > 0) threads = atoi(t);
+    if (const char* p = std::getenv("PORT")) port = std::atoi(p);
+    if (const char* t = std::getenv("THREADS")) {
+        const int tv = std::atoi(t);
+        if (tv > 0) threads = tv;
+    }
 
-    HttpService router;
-    router.GET("/plaintext", on_plaintext);
-    router.GET("/json", on_json);
+    hv::HttpService router;
+    router.GET("/plaintext", [](HttpRequest*, HttpResponse* resp) {
+        resp->content_type = TEXT_PLAIN;
+        return resp->String("Hello, World!");
+    });
+    router.GET("/json", [](HttpRequest*, HttpResponse* resp) {
+        resp->content_type = APPLICATION_JSON;
+        return resp->String("{\"message\":\"Hello, World!\"}");
+    });
 
-    http_server_t server;
-    memset(&server, 0, sizeof(server));
-    strncpy(server.host, "127.0.0.1", sizeof(server.host) - 1);
-    server.port = port;
-    server.service = &router;
-    server.worker_processes = 0;
-    server.worker_threads = threads;
-    return http_server_run(&server, 1);
+    hv::HttpServer server;
+    server.setHost("127.0.0.1");
+    server.setPort(port);
+    server.setThreadNum(threads);
+    server.registerHttpService(&router);
+    server.run();
+    return 0;
 }

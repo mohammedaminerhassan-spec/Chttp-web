@@ -117,6 +117,10 @@ public:
         return fired;
     }
 
+    [[nodiscard]] CHTTP_FORCE_INLINE bool needs_tick(std::uint64_t now_ms) const noexcept {
+        return last_now_ms_ == 0 || (now_ms > last_now_ms_ && (now_ms - last_now_ms_) >= tick_ms_);
+    }
+
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t active_timers() const noexcept { return pool_.active(); }
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t bytes_reserved() const noexcept { return pool_.bytes_reserved(); }
 

@@ -142,7 +142,9 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
             e.cb(e.fd, flags, e.user_data);
         }
     }
-    timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
+    if (now_ms_hint == 0 || timers_.needs_tick(now_ms_hint)) {
+        timers_.tick(now_ms_hint ? now_ms_hint : steady_now_ms());
+    }
     return n;
 }
 

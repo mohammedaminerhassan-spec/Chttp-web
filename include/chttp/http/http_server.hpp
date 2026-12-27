@@ -102,6 +102,11 @@ public:
     bool run() noexcept;
     bool start_async() noexcept;
     void stop() noexcept;
+    // Async-signal-safe stop trigger for run() (safe to call from SIGINT/SIGTERM).
+    void request_stop() noexcept {
+        stop_requested_.store(true, std::memory_order_release);
+        running_.store(false, std::memory_order_release);
+    }
 
     [[nodiscard]] ServerStats stats() const noexcept;
 
@@ -339,6 +344,11 @@ private:
             bool               valid  = false;
         };
         RouteSlot route_cache[64];
+        RouteSlot last_route; // L0 1-entry cache: skips hash math on repeated/pipelined routes
+        // Reusable per-worker request/response scratch (avoids ~4.9 KB stack
+        // construction/destruction on every recv() and keeps them hot in L1).
+        HttpRequest req_scratch;
+        Response    resp_scratch;
 
         // Cached 200-response header template (prefix up to Content-Length
         // digits + suffix after them), synced strictly to DateCache::current_sec().
@@ -353,6 +363,7 @@ private:
         std::size_t      tmpl_full_body_len = static_cast<std::size_t>(-1);
         std::int64_t     tmpl_date_sec      = -1;
         int              tmpl_kind          = -1; // 0=text/plain, 1=application/json
+        std::uint8_t     tmpl_writer_digits = 2;  // cached digit count for zero-memmove json_write (2 covers 10..99 B)
         bool             tmpl_keep_alive    = false;
 
         Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
@@ -425,6 +436,7 @@ private:
     std::uint16_t                        bound_port_  = 0;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::atomic<bool>                    running_{false};
+    std::atomic<bool>                    stop_requested_{false};
 };
 
 } // namespace chttp

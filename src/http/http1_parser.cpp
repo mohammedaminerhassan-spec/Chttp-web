@@ -101,7 +101,40 @@ CHTTP_FORCE_INLINE HeaderLineScan scan_header_line(const char* p, const char* en
         }
     }
 #endif
-    // SWAR tail / small lines (also the SSE2/NEON path): word-at-a-time
+#if defined(__SSE2__)
+    // Fast 16-byte SIMD path for typical single-request headers (e.g. "Host: 127.0.0.1:18080\r\n" = 23 B)
+    // that fall just below the 32-byte AVX2 threshold.
+    if (i + 16 <= len) {
+        const __m128i vcr  = _mm_set1_epi8('\r');
+        const __m128i vlf  = _mm_set1_epi8('\n');
+        const __m128i vnul = _mm_set1_epi8('\0');
+        const __m128i vcol = _mm_set1_epi8(':');
+        while (i + 16 <= len) {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+            const unsigned crm = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcr)));
+            const unsigned spc = crm |
+                static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf))) |
+                static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vnul)));
+            const unsigned cm = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcol)));
+            if (spc != 0) {
+                const std::size_t first = static_cast<std::size_t>(std::countr_zero(spc));
+                if ((crm & (1u << first)) != 0) {
+                    r.cr = p + i + first;
+                    if (!r.colon && cm != 0) {
+                        const unsigned before = (first == 0) ? 0u : (cm & ((1u << first) - 1u));
+                        if (before != 0) r.colon = p + i + static_cast<std::size_t>(std::countr_zero(before));
+                    }
+                    return r;
+                }
+                r.bad = true;
+                return r;
+            }
+            if (!r.colon && cm != 0) r.colon = p + i + static_cast<std::size_t>(std::countr_zero(cm));
+            i += 16;
+        }
+    }
+#endif
+    // SWAR tail / small lines (also the NEON path): word-at-a-time
     // zero-byte detection for CR/LF/NUL (+colon tracked), candidate words
     // verified scalar-wise (SWAR borrow false positives can't escape).
     const std::uint64_t ones = 0x0101010101010101ULL;
@@ -225,8 +258,14 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 const HttpMethod m = (sp1_pos == 3 && data[0] == 'G' && data[1] == 'E' && data[2] == 'T')
                                          ? HttpMethod::GET
                                          : parse_method({data, sp1_pos});
-                const bool is11 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0;
-                const bool is10 = ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0;
+                std::uint64_t ver_word = 0;
+                if (ver_len == 8) std::memcpy(&ver_word, data + ver_off, 8);
+                const bool is11 = (std::endian::native == std::endian::little)
+                                      ? (ver_len == 8 && ver_word == 0x312E312F50545448ULL) // "HTTP/1.1"
+                                      : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0);
+                const bool is10 = !is11 && ((std::endian::native == std::endian::little)
+                                      ? (ver_len == 8 && ver_word == 0x302E312F50545448ULL) // "HTTP/1.0"
+                                      : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0));
                 if (m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10)) {
                     out.method = m;
                     out.target = {data + sp1_pos + 1, target_len};

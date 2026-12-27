@@ -251,7 +251,12 @@ void HttpServer::spawn_worker(Worker* w, bool own_listen_sock) noexcept {
 
 bool HttpServer::run() noexcept {
     if (!listen_sock_.valid() && !bind()) return false;
+    if (stop_requested_.load(std::memory_order_acquire)) return true;
     running_.store(true, std::memory_order_release);
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        running_.store(false, std::memory_order_release);
+        return true;
+    }
 
     // Spawn secondary workers if threads > 1
     for (std::size_t i = 1; i < workers_.size(); ++i) {
@@ -274,6 +279,7 @@ bool HttpServer::run() noexcept {
 bool HttpServer::start_async() noexcept {
     if (!listen_sock_.valid() && !bind()) return false;
     if (running_.load(std::memory_order_acquire)) return true;
+    if (stop_requested_.load(std::memory_order_acquire)) return true;
 
     running_.store(true, std::memory_order_release);
     for (auto& wp : workers_) {
@@ -292,6 +298,7 @@ void HttpServer::stop() noexcept {
             if (wp->thread.joinable()) wp->thread.join();
         }
     }
+    stop_requested_.store(false, std::memory_order_release);
     listen_sock_.close();
 }
 
@@ -942,9 +949,19 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
     // Fast response batching (corking) into worker's shared send_buf!
     std::size_t cork_pos = 0;
     const std::size_t cork_cap = w->send_buf.size();
-    HttpRequest req;
-    Response resp;
+    HttpRequest& req = w->req_scratch;
+    Response& resp = w->resp_scratch;
+    const bool has_mw = router_.has_middleware();
+    const bool send_date = cfg_.send_date_header;
+    const std::size_t max_body = cfg_.max_body_size;
+    const std::size_t max_pending_tx = cfg_.max_pending_tx;
+    const std::int64_t date_sec = send_date ? w->date_sec_cached : 0;
     const char* buf_end = reinterpret_cast<const char*>(data) + len;
+    struct ReqFlusher {
+        std::uint64_t& dst;
+        std::uint64_t  n = 0;
+        ~ReqFlusher() noexcept { if (n) dst += n; }
+    } batch_reqs{w->reqs_plain};
 
     while (offset < len && conn->state == ConnState::Http) {
         std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
@@ -966,7 +983,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 pr = Http1Parser::parse_request(view, req, consumed);
             } else if (pr == ParseResult::Incomplete) {
                 const std::uint64_t nowms = w->now_ms ? w->now_ms : steady_now_ms();
-                if (st->headers_done && st->content_length > cfg_.max_body_size) {
+                if (st->headers_done && st->content_length > max_body) {
                     char err_buf[256];
                     Http1Builder b(err_buf, sizeof(err_buf));
                     auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
@@ -986,7 +1003,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     conn->expect_continue_sent = true;
                 }
                 const std::size_t cap = st->headers_done
-                                            ? (cfg_.max_body_size + cfg_.max_header_size)
+                                            ? (max_body + cfg_.max_header_size)
                                             : cfg_.max_header_size;
                 if (CHTTP_UNLIKELY(view.size() > cap)) {
                     char err_buf[256];
@@ -1041,7 +1058,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             const bool headers_complete = (he != nullptr);
 
             // Reject oversized bodies before sending 100 Continue.
-            if (CHTTP_UNLIKELY(req.content_length > cfg_.max_body_size)) {
+            if (CHTTP_UNLIKELY(req.content_length > max_body)) {
                 char err_buf[256];
                 Http1Builder b(err_buf, sizeof(err_buf));
                 auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
@@ -1067,7 +1084,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
             // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
             const std::size_t cap = headers_complete
-                                        ? (cfg_.max_body_size + cfg_.max_header_size)
+                                        ? (max_body + cfg_.max_header_size)
                                         : cfg_.max_header_size;
             if (CHTTP_UNLIKELY(view.size() > cap)) {
                 char err_buf[256];
@@ -1130,7 +1147,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 }
             }
             // Cache complete-headers state so body drip doesn't reparse from 0.
-            if (conn->inc == nullptr && headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
+            if (conn->inc == nullptr && headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= max_body) {
                 const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
                 if (hend <= cfg_.max_header_size) {
                     conn->hdr_end_cached = hend;
@@ -1140,7 +1157,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             return;
         }
 
-        if (CHTTP_UNLIKELY(req.content_length > cfg_.max_body_size)) {
+        if (CHTTP_UNLIKELY(req.content_length > max_body)) {
             char err_buf[256];
             Http1Builder b(err_buf, sizeof(err_buf));
             auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
@@ -1211,16 +1228,18 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
         }
 
-        // Reset per-request arena BEFORE chunked decoding so decoded body stays valid.
-        w->arena.reset();
+        // Reset per-request arena only when actually used (or before chunked decoding).
+        if (CHTTP_UNLIKELY(req.chunked || w->arena.used() != 0 || w->arena.has_overflow())) {
+            w->arena.reset();
+        }
         if (CHTTP_UNLIKELY(req.chunked)) {
             const std::size_t avail = req.body.size();
-            const std::size_t cap = avail < cfg_.max_body_size ? avail : cfg_.max_body_size;
+            const std::size_t cap = avail < max_body ? avail : max_body;
             char* dec_buf = cap > 0 ? w->arena.alloc_chars(cap) : nullptr;
             std::size_t dlen = 0, dcons = 0;
             const ParseResult cr = Http1Parser::decode_chunked(req.body, dec_buf, cap, dlen, dcons);
             if (cr == ParseResult::Incomplete) {
-                if (CHTTP_UNLIKELY(view.size() > cfg_.max_body_size + cfg_.max_header_size)) {
+                if (CHTTP_UNLIKELY(view.size() > max_body + cfg_.max_header_size)) {
                     char err_buf[256];
                     Http1Builder b(err_buf, sizeof(err_buf));
                     auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
@@ -1264,9 +1283,9 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             consumed += dcons;
         }
 
-        // Route & invoke handler. Static routes (<=16 B paths) hit the per-worker
-        // word-key cache, masked to exact path length so query strings / trailing
-        // bytes never cause misses or cache thrashing.
+        // Route & invoke handler. Static routes (<=16 B paths) check the L0
+        // last-route entry first (skips hashing on repeated/pipelined traffic),
+        // then the 64-entry per-worker word-key cache.
         resp.reset();
         const RouteEntry* entry = nullptr;
         if (CHTTP_LIKELY(req.path.size() <= 16 && req.path.data() + 16 <= buf_end &&
@@ -1280,15 +1299,23 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 std::memcpy(&hi, req.path.data() + 8, 8);
                 if (plen < 16) hi &= ((1ULL << ((plen - 8) * 8)) - 1ULL);
             }
-            auto& slot = w->route_cache[((lo ^ (lo >> 32) ^ hi * 0x9e3779b97f4a7c15ULL ^ plen * 0x100000001b3ULL) >> 58) & 63];
-            if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == plen &&
-                             slot.lo == lo && slot.hi == hi)) {
-                entry = slot.entry;
+            if (CHTTP_LIKELY(w->last_route.valid && w->last_route.method == req.method &&
+                             w->last_route.len == plen && w->last_route.lo == lo &&
+                             w->last_route.hi == hi)) {
+                entry = w->last_route.entry;
             } else {
-                entry = router_.match_entry(req.method, req.path, req.params);
-                if (entry != nullptr && req.params.empty()) {
-                    slot.lo = lo; slot.hi = hi; slot.len = plen;
-                    slot.entry = entry; slot.method = req.method; slot.valid = true;
+                auto& slot = w->route_cache[((lo ^ (lo >> 32) ^ hi * 0x9e3779b97f4a7c15ULL ^ plen * 0x100000001b3ULL) >> 58) & 63];
+                if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == plen &&
+                                 slot.lo == lo && slot.hi == hi)) {
+                    entry = slot.entry;
+                    w->last_route = slot;
+                } else {
+                    entry = router_.match_entry(req.method, req.path, req.params);
+                    if (entry != nullptr && req.params.empty()) {
+                        slot.lo = lo; slot.hi = hi; slot.len = plen;
+                        slot.entry = entry; slot.method = req.method; slot.valid = true;
+                        w->last_route = slot;
+                    }
                 }
             }
         } else {
@@ -1296,7 +1323,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
 
         // Inline fast path: no middleware + stateless raw handler pointer.
-        if (CHTTP_LIKELY(!router_.has_middleware() && entry != nullptr && entry->raw != nullptr)) {
+        if (CHTTP_LIKELY(!has_mw && entry != nullptr && entry->raw != nullptr)) {
             entry->raw(req, resp);
         } else {
             router_.dispatch(entry, req, resp);
@@ -1349,12 +1376,11 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 kind = -1;
             }
             if (CHTTP_LIKELY(kind >= 0)) {
-                const std::int64_t date_sec = cfg_.send_date_header ? w->date_sec_cached : 0;
                 if (CHTTP_UNLIKELY(kind != w->tmpl_kind || w->tmpl_keep_alive != req.keep_alive ||
                                    date_sec != w->tmpl_date_sec)) {
                     Http1Builder tb(w->tmpl_prefix, sizeof(w->tmpl_prefix));
                     tb.write_raw("HTTP/1.1 200 OK\r\n", 17);
-                    if (cfg_.send_date_header) tb.write_raw(DateCache::header_line());
+                    if (send_date) tb.write_raw(DateCache::header_line());
                     tb.write_raw("Content-Type: ", 14);
                     tb.write_raw(resp.content_type);
                     tb.write_raw("\r\nContent-Length: ", 18);
@@ -1371,12 +1397,11 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     w->tmpl_full_body_len = static_cast<std::size_t>(-1);
                 }
                 if (resp.body_writer != nullptr) {
-                    // Direct-to-cork writer with a 20-byte digit reserve:
-                    // body is written at its final offset, then only the
-                    // tiny suffix (<=23 B) shifts left over the unused
-                    // reserve — the body is never memmoved.
-                    constexpr std::size_t kDigitReserve = 20;
-                    const std::size_t hdr_reserve = w->tmpl_prefix_len + kDigitReserve + w->tmpl_suffix_len;
+                    // Direct-to-cork writer with cached digit-width prediction:
+                    // steady-state JSON responses hit zero memmove (digits drop
+                    // straight into the exact reserved slot).
+                    const std::size_t est_digits = w->tmpl_writer_digits;
+                    const std::size_t hdr_reserve = w->tmpl_prefix_len + est_digits + w->tmpl_suffix_len;
                     if (cork_pos + hdr_reserve + 128 > cork_cap && cork_pos > 0) {
                         write_or_queue(conn, w->send_buf.data(), cork_pos);
                         cork_pos = 0;
@@ -1385,7 +1410,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         char* base = w->send_buf.data() + cork_pos;
                         copy_prefix_fast(base, w->tmpl_prefix, w->tmpl_prefix_len);
                         char* len_dst = base + w->tmpl_prefix_len;
-                        char* suf_dst = len_dst + kDigitReserve;
+                        char* suf_dst = len_dst + est_digits;
                         if (CHTTP_LIKELY(w->tmpl_suffix_len == 4)) {
                             std::memcpy(suf_dst, "\r\n\r\n", 4);
                         } else {
@@ -1409,13 +1434,24 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                                 (void)ec;
                                 numlen = static_cast<std::size_t>(np - numbuf);
                             }
-                            std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
-                            if (CHTTP_LIKELY(numlen != kDigitReserve)) {
-                                std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                            const std::size_t final_len = w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
+                            if (CHTTP_LIKELY(cork_pos + final_len <= cork_cap)) {
+                                if (CHTTP_UNLIKELY(numlen != est_digits)) {
+                                    if (numlen > est_digits) {
+                                        std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                                        std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                                    } else {
+                                        std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                                        std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                                    }
+                                    if (numlen >= 1 && numlen <= 20) {
+                                        w->tmpl_writer_digits = static_cast<std::uint8_t>(numlen);
+                                    }
+                                }
+                                copy_bytes(len_dst, numbuf, numlen);
+                                cork_pos += final_len;
+                                built_fast = true;
                             }
-                            copy_bytes(len_dst, numbuf, numlen);
-                            cork_pos += w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
-                            built_fast = true;
                         }
                     }
                     if (!built_fast) {
@@ -1578,18 +1614,17 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         } else {
             offset += consumed;
         }
-        conn->expect_continue_sent = false;
-        w->reqs_plain += 1;
+        if (CHTTP_UNLIKELY(conn->expect_continue_sent)) conn->expect_continue_sent = false;
+        batch_reqs.n += 1;
 
-        if (!req.keep_alive) {
+        if (CHTTP_UNLIKELY(!req.keep_alive)) {
             conn->state = ConnState::Closing;
             break;
         }
 
-        // Read backpressure: if queued output exceeds the cap, flush the cork,
-        // stash the unprocessed tail, and stop reading/processing until the
-        // peer drains (maybe_resume_read). Never drop queued responses.
-        if (CHTTP_UNLIKELY(queued_tx_bytes(conn) + cork_pos > cfg_.max_pending_tx)) {
+        // Read backpressure: skip queued-bytes math unless pending_tx exists or cork exceeds cap.
+        if (CHTTP_UNLIKELY((conn->pending_tx != nullptr || cork_pos > max_pending_tx) &&
+                           queued_tx_bytes(conn) + cork_pos > max_pending_tx)) {
             if (cork_pos > 0) {
                 write_or_queue(conn, w->send_buf.data(), cork_pos);
                 cork_pos = 0;

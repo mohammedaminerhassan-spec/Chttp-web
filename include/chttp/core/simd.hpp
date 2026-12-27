@@ -54,7 +54,7 @@ void ws_xor_mask_avx512(std::uint8_t* data, std::size_t len, const std::uint8_t 
 // ============================================================================
 [[nodiscard]] CHTTP_FORCE_INLINE const char* find_byte(const char* ptr, std::size_t len, char target) noexcept {
 #if defined(CHTTP_HAS_AVX512_DISPATCH)
-    if (len >= 64 && avx512_enabled()) return find_byte_avx512(ptr, len, target);
+    if (len >= 256 && avx512_enabled()) return find_byte_avx512(ptr, len, target);
 #endif
     std::size_t i = 0;
 #if defined(__AVX2__)
@@ -124,7 +124,7 @@ void ws_xor_mask_avx512(std::uint8_t* data, std::size_t len, const std::uint8_t 
 // Single-pass search for either of two bytes (e.g. '\n' or '\0' in HTTP header values).
 [[nodiscard]] CHTTP_FORCE_INLINE bool has_either_byte(const char* ptr, std::size_t len, char a, char b) noexcept {
 #if defined(CHTTP_HAS_AVX512_DISPATCH)
-    if (len >= 64 && avx512_enabled()) return has_either_byte_avx512(ptr, len, a, b);
+    if (len >= 256 && avx512_enabled()) return has_either_byte_avx512(ptr, len, a, b);
 #endif
     std::size_t i = 0;
 #if defined(__AVX2__)
@@ -300,7 +300,7 @@ CHTTP_FORCE_INLINE void to_lower_inplace(char* data, std::size_t len) noexcept {
 // ============================================================================
 CHTTP_FORCE_INLINE void ws_xor_mask(std::uint8_t* data, std::size_t len, const std::uint8_t mask[4]) noexcept {
 #if defined(CHTTP_HAS_AVX512_DISPATCH)
-    if (len >= 64 && avx512_enabled()) {
+    if (len >= 256 && avx512_enabled()) {
         ws_xor_mask_avx512(data, len, mask);
         return;
     }

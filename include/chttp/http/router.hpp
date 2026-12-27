@@ -47,11 +47,11 @@ struct Response {
         ct_ptr_ = kCtTextPlain;
         ct_kind_ = 0;
         body_view = {};
-        body_owned.clear();
+        if (CHTTP_UNLIKELY(!body_owned.empty())) body_owned.clear();
         body_writer = nullptr;
         body_writer_ctx = nullptr;
-        extra_headers.clear();
-        content_length_override.reset();
+        if (CHTTP_UNLIKELY(!extra_headers.empty())) extra_headers.clear();
+        if (CHTTP_UNLIKELY(content_length_override.has_value())) content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void text(std::string_view s, int code = 200) noexcept {
@@ -60,10 +60,10 @@ struct Response {
         ct_ptr_ = kCtTextPlain;
         ct_kind_ = 0;
         body_view = s;
-        body_owned.clear();
+        if (CHTTP_UNLIKELY(!body_owned.empty())) body_owned.clear();
         body_writer = nullptr;
         body_writer_ctx = nullptr;
-        content_length_override.reset();
+        if (CHTTP_UNLIKELY(content_length_override.has_value())) content_length_override.reset();
     }
 
     // Owning overload: an rvalue std::string is MOVED into body_owned instead
@@ -88,10 +88,10 @@ struct Response {
         ct_ptr_ = kCtAppJson;
         ct_kind_ = 1;
         body_view = s;
-        body_owned.clear();
+        if (CHTTP_UNLIKELY(!body_owned.empty())) body_owned.clear();
         body_writer = nullptr;
         body_writer_ctx = nullptr;
-        content_length_override.reset();
+        if (CHTTP_UNLIKELY(content_length_override.has_value())) content_length_override.reset();
     }
 
     template <typename S>
@@ -115,10 +115,10 @@ struct Response {
         ct_ptr_ = kCtAppJson;
         ct_kind_ = 1;
         body_view = {};
-        body_owned.clear();
+        if (CHTTP_UNLIKELY(!body_owned.empty())) body_owned.clear();
         body_writer = fn;
         body_writer_ctx = ctx;
-        content_length_override.reset();
+        if (CHTTP_UNLIKELY(content_length_override.has_value())) content_length_override.reset();
     }
 
     CHTTP_FORCE_INLINE void json_owned(std::string s, int code = 200) noexcept {

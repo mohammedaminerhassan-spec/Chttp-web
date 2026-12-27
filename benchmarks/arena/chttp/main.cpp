@@ -1,28 +1,38 @@
 #include "chttp/chttp.hpp"
 
-#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <thread>
+#if defined(__GLIBC__)
+  #include <malloc.h>
+#endif
 
 using namespace chttp;
 
 namespace {
-volatile std::sig_atomic_t g_stop = 0;
-void on_stop_signal(int) noexcept { g_stop = 1; }
+HttpServer* g_server = nullptr;
+void on_stop_signal(int) noexcept {
+    if (g_server) g_server->request_stop();
+}
 } // namespace
 
 int main() {
+#if defined(__GLIBC__)
+    // Single malloc arena avoids per-thread arena RSS overhead on Linux glibc.
+    ::mallopt(M_ARENA_MAX, 1);
+#endif
+
     ServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = 8080;
     cfg.threads = std::thread::hardware_concurrency();
     if (cfg.threads == 0) cfg.threads = 1;
     cfg.backlog = 4096;
-    cfg.max_conns = 1024;      // Right-sized pool per worker (#1 lowest Peak RSS!)
+    cfg.max_conns = 512;       // 2048 total across 4 workers (8x CONNS=256)
     cfg.recv_buf_size = 16384; // 16 KB shared per worker
     cfg.send_buf_size = 32768; // 32 KB shared cork buffer per worker
-    cfg.pin_threads = false; // Allow Linux scheduler to avoid wrk cores on shared 4-core host
+    cfg.arena_size = 4096;     // 4 KB lazy per-worker request arena
+    cfg.pin_threads = false;   // Allow Linux scheduler to avoid wrk cores on shared 4-core host
     cfg.send_date_header = false; // Minimal wire like Cinatra's defaults (library default stays true)
 
     if (const char* p = std::getenv("PORT")) {
@@ -57,15 +67,14 @@ int main() {
         });
     });
 
-    // Graceful signal shutdown (start_async + stop) instead of run(): a
-    // SIGKILL/SIGTERM-default exit skips atexit handlers, which would lose
-    // -fprofile-generate (.gcda) coverage data written at normal exit.
+    // Run worker 0 directly on the main thread (4 threads total instead of 5):
+    // drops an entire pthread stack/TCB/arena and removes 50ms sleep wakeups.
+    // request_stop() is lock-free / async-signal-safe and drains gracefully
+    // so PGO profile data flushes cleanly on SIGTERM.
+    g_server = &server;
     std::signal(SIGINT, on_stop_signal);
     std::signal(SIGTERM, on_stop_signal);
-    if (!server.bind() || !server.start_async()) return 1;
-    while (g_stop == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    server.stop();
-    return 0;
+    const bool ok = server.run();
+    g_server = nullptr;
+    return ok ? 0 : 1;
 }

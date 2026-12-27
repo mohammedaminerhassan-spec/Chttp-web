@@ -74,37 +74,78 @@ jobs:
           curl -fsSL https://nim-lang.org/choosenim/init.sh | sh -s -- -y
           echo "$HOME/.nimble/bin" >> "$GITHUB_PATH"
 
-      - name: Build Chttp-web (clang++ PGO train + static)
+      - name: Build Chttp-web (static musl for minimal RSS, fallback to clang++ PGO)
         run: |
           set -e
-          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
-          cmake --build benchmarks/arena/chttp/build --parallel
-          LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS=4 \
-            ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
-          pid=$!
-          for _ in $(seq 1 50); do
-            if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
-            sleep 0.1
-          done
-          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1 || true
-          wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18123/plaintext" -- /plaintext >/dev/null 2>&1 || true
-          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
-          kill "$pid" 2>/dev/null || true
-          wait "$pid" 2>/dev/null || true
-          PGO=
-          PROFDATA_ARGS=""
-          PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1)
-          if [ -s /tmp/chttp_train.profraw ] && [ -n "$PROFTOOL" ]; then
-            "$PROFTOOL" merge -o benchmarks/arena/chttp/build/default.profdata /tmp/chttp_train.profraw
-            PGO=use
-            PROFDATA_ARGS="-DCHTTP_PROFDATA=$PWD/benchmarks/arena/chttp/build/default.profdata"
-          else
-            echo "No clang profile produced — building without PGO"
+          MUSL_OK=0
+          if command -v zig >/dev/null 2>&1; then
+            printf '#!/usr/bin/env bash\nexec zig cc -target x86_64-linux-musl "$@"\n' > /tmp/zig-cc
+            printf '#!/usr/bin/env bash\nexec zig c++ -target x86_64-linux-musl "$@"\n' > /tmp/zig-cxx
+            printf '#!/usr/bin/env bash\nexec zig ar "$@"\n' > /tmp/zig-ar
+            printf '#!/usr/bin/env bash\nexec zig ranlib "$@"\n' > /tmp/zig-ranlib
+            chmod +x /tmp/zig-cc /tmp/zig-cxx /tmp/zig-ar /tmp/zig-ranlib
+            rm -rf benchmarks/arena/chttp/build
+            if cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=/tmp/zig-cc \
+              -DCMAKE_CXX_COMPILER=/tmp/zig-cxx \
+              -DCMAKE_AR=/tmp/zig-ar \
+              -DCMAKE_RANLIB=/tmp/zig-ranlib \
+              -DCMAKE_C_FLAGS="-march=x86-64-v3" \
+              -DCMAKE_CXX_FLAGS="-march=x86-64-v3" \
+              -DCHTTP_NATIVE_ARCH=OFF \
+              -DCHTTP_ENABLE_URING=OFF \
+              -DCHTTP_STATIC_MUSL=ON && \
+              cmake --build benchmarks/arena/chttp/build --parallel; then
+              PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+              spid=$!
+              for _ in $(seq 1 30); do
+                if curl -sf "http://127.0.0.1:18124/plaintext" >/dev/null 2>&1; then
+                  if curl -sf "http://127.0.0.1:18124/json" | grep -q "Hello, World!"; then
+                    MUSL_OK=1
+                  fi
+                  break
+                fi
+                sleep 0.1
+              done
+              kill "$spid" 2>/dev/null || true
+              wait "$spid" 2>/dev/null || true
+            fi
           fi
-          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=$PGO $PROFDATA_ARGS
-          cmake --build benchmarks/arena/chttp/build --parallel
+          if [ "$MUSL_OK" = "1" ]; then
+            echo "Built Chttp-web with static musl + libc++ (minimal RSS)"
+          else
+            echo "musl build unavailable — falling back to clang++ PGO + static glibc"
+            rm -rf benchmarks/arena/chttp/build
+            CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
+            cmake --build benchmarks/arena/chttp/build --parallel
+            LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS=4 \
+              ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+            pid=$!
+            for _ in $(seq 1 50); do
+              if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
+              sleep 0.1
+            done
+            wrk -t2 -c256 -d3s "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1 || true
+            wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18123/plaintext" -- /plaintext >/dev/null 2>&1 || true
+            wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            PGO=
+            PROFDATA_ARGS=""
+            PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1)
+            if [ -s /tmp/chttp_train.profraw ] && [ -n "$PROFTOOL" ]; then
+              "$PROFTOOL" merge -o benchmarks/arena/chttp/build/default.profdata /tmp/chttp_train.profraw
+              PGO=use
+              PROFDATA_ARGS="-DCHTTP_PROFDATA=$PWD/benchmarks/arena/chttp/build/default.profdata"
+            else
+              echo "No clang profile produced — building without PGO"
+            fi
+            CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=$PGO $PROFDATA_ARGS
+            cmake --build benchmarks/arena/chttp/build --parallel
+          fi
 
       - name: Build Chttp-web tests & verify (clang++)
         run: |
@@ -151,6 +192,18 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=/usr/local
           cmake --build benchmarks/arena/deps/drogon-web/build --parallel
           sudo cmake --install benchmarks/arena/deps/drogon-web/build
+          # Work around unquoted empty @..._FOUND@ expansions in DrogonConfig.cmake (e.g. "if( AND 1)")
+          sudo python3 - <<'PY'
+          import re
+          p = "/usr/local/lib/cmake/Drogon/DrogonConfig.cmake"
+          with open(p, "r", encoding="utf-8") as f:
+              s = f.read()
+          s = re.sub(r"if\(\s*AND\s+", "if(0 AND ", s)
+          s = re.sub(r"\s+AND\s*\)", " AND 0)", s)
+          s = re.sub(r"if\(\s*\)", "if(0)", s)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          PY
           cmake -S benchmarks/arena/ultrantor -B benchmarks/arena/ultrantor/build \
             -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build benchmarks/arena/ultrantor/build --parallel
