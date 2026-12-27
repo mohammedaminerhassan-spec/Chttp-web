@@ -43,12 +43,12 @@ fn main() -> std::io::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(8080);
 
-    HttpServer::new(|| {
+    HttpServer::serve(
         App::new()
             .at("/plaintext", get(handler_service(plaintext)))
             .at("/json", get(handler_service(json_endpoint)))
-            .finish()
-    })
+            .finish(),
+    )
     .worker_threads(threads)
     .backlog(4096)
     .bind(("127.0.0.1", port))?
