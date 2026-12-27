@@ -96,7 +96,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p benchmarks/arena/deps benchmarks/arena/facilio/build
-          git clone --depth 1 --branch v0.7.5 https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
+          git clone --depth 1 --branch 0.7.x https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
           FIO_DIR=benchmarks/arena/deps/facil.io/lib/facil
           clang -O3 -DNDEBUG -std=c11 \
             -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" -I"${FIO_DIR}/cli" \
