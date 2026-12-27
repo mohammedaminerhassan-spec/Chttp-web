@@ -34,6 +34,19 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Build Chttp-web (clang++ PGO train + static)
         run: |
           set -e
@@ -98,13 +111,47 @@ jobs:
           mkdir -p benchmarks/arena/deps benchmarks/arena/facilio/build
           git clone --depth 1 --branch 0.7.x https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
           FIO_DIR=benchmarks/arena/deps/facil.io/lib/facil
-          clang -O3 -DNDEBUG -std=c11 \
+          clang -O3 -DNDEBUG -std=c11 -w \
             -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" \
             -I"${FIO_DIR}/http/parsers" -I"${FIO_DIR}/cli" \
             -I"${FIO_DIR}/redis" -I"${FIO_DIR}/tls" \
             $(find "${FIO_DIR}" -name '*.c' ! -name '*tls*' ! -name '*openssl*' ! -path '*/legacy/*') \
             benchmarks/arena/facilio/main.c \
             -pthread -lm -o benchmarks/arena/facilio/build/bench_facilio
+
+      - name: Build Lwan (C)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps benchmarks/arena/lwan/build
+          git clone --depth 1 https://github.com/lpereira/lwan.git benchmarks/arena/deps/lwan
+          cmake -S benchmarks/arena/deps/lwan -B benchmarks/arena/deps/lwan/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build benchmarks/arena/deps/lwan/build --target lwan-static --parallel
+          clang -O3 -DNDEBUG -w \
+            -Ibenchmarks/arena/deps/lwan/src/lib \
+            -Ibenchmarks/arena/deps/lwan/build/src/lib \
+            benchmarks/arena/lwan/main.c \
+            benchmarks/arena/deps/lwan/build/src/lib/liblwan.a \
+            -pthread -lz -lm -o benchmarks/arena/lwan/build/bench_lwan
+
+      - name: Build fasthttp (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/fasthttp && go mod tidy && go build -o bench_fasthttp .)
+
+      - name: Build gnet (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
+
+      - name: Build ASP.NET Core Kestrel (.NET 8)
+        continue-on-error: true
+        run: |
+          dotnet publish benchmarks/arena/kestrel/bench_kestrel.csproj -c Release -o benchmarks/arena/kestrel/out
+
+      - name: Prepare Bun runner
+        run: |
+          chmod +x benchmarks/arena/bun/run_bun.sh
 
       - name: Build may_minihttp (Rust)
         continue-on-error: true
