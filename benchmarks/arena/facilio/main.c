@@ -7,14 +7,14 @@
 static void on_request(http_s* h) {
     fio_str_info_s p = fiobj_obj2cstr(h->path);
     if (p.len == 10 && memcmp(p.data, "/plaintext", 10) == 0) {
-        http_set_header2(h, (fio_str_info_s){"content-type", 12, 0},
-                         (fio_str_info_s){"text/plain; charset=utf-8", 25, 0});
+        http_set_header2(h, (fio_str_info_s){.data = (char*)"content-type", .len = 12},
+                         (fio_str_info_s){.data = (char*)"text/plain; charset=utf-8", .len = 25});
         http_send_body(h, "Hello, World!", 13);
         return;
     }
     if (p.len == 5 && memcmp(p.data, "/json", 5) == 0) {
-        http_set_header2(h, (fio_str_info_s){"content-type", 12, 0},
-                         (fio_str_info_s){"application/json", 16, 0});
+        http_set_header2(h, (fio_str_info_s){.data = (char*)"content-type", .len = 12},
+                         (fio_str_info_s){.data = (char*)"application/json", .len = 16});
         http_send_body(h, "{\"message\":\"Hello, World!\"}", 27);
         return;
     }

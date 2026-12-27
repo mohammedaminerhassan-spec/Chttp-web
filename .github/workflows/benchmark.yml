@@ -99,9 +99,10 @@ jobs:
           git clone --depth 1 --branch 0.7.x https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
           FIO_DIR=benchmarks/arena/deps/facil.io/lib/facil
           clang -O3 -DNDEBUG -std=c11 \
-            -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" -I"${FIO_DIR}/cli" \
+            -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" \
+            -I"${FIO_DIR}/http/parsers" -I"${FIO_DIR}/cli" \
             -I"${FIO_DIR}/redis" -I"${FIO_DIR}/tls" \
-            $(find "${FIO_DIR}" -name '*.c' ! -name '*tls*' ! -name '*openssl*') \
+            $(find "${FIO_DIR}" -name '*.c' ! -name '*tls*' ! -name '*openssl*' ! -path '*/legacy/*') \
             benchmarks/arena/facilio/main.c \
             -pthread -lm -o benchmarks/arena/facilio/build/bench_facilio
 
