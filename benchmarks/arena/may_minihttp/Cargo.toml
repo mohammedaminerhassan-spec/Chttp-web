@@ -1,0 +1,16 @@
+[package]
+name = "bench_may_minihttp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+may = "0.3"
+may_minihttp = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

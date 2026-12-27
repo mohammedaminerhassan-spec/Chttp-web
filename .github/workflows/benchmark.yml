@@ -77,6 +77,39 @@ jobs:
           ./build_ci/chttp_tests
           ./build_ci/chttp_bench
 
+      - name: Build uWebSockets (C++20 + uSockets, no TLS/QUIC)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps benchmarks/arena/uwebsockets/build
+          git clone --depth 1 https://github.com/uNetworking/uWebSockets.git benchmarks/arena/deps/uWebSockets
+          git -C benchmarks/arena/deps/uWebSockets submodule update --init --depth 1 uSockets
+          WITH_OPENSSL=0 WITH_LIBUV=0 WITH_QUIC=0 WITH_BORINGSSL=0 \
+            make -C benchmarks/arena/deps/uWebSockets/uSockets -j"$(nproc)" CC=clang
+          clang++ -O3 -std=c++20 -DUWS_NO_ZLIB -DLIBUS_NO_SSL \
+            -Ibenchmarks/arena/deps/uWebSockets/src \
+            -Ibenchmarks/arena/deps/uWebSockets/uSockets/src \
+            benchmarks/arena/uwebsockets/main.cpp \
+            benchmarks/arena/deps/uWebSockets/uSockets/uSockets.a \
+            -pthread -o benchmarks/arena/uwebsockets/build/bench_uws
+
+      - name: Build facil.io (C)
+        continue-on-error: true
+        run: |
+          mkdir -p benchmarks/arena/deps benchmarks/arena/facilio/build
+          git clone --depth 1 https://github.com/boazsegev/facil.io.git benchmarks/arena/deps/facil.io
+          FIO_DIR=benchmarks/arena/deps/facil.io/lib/facil
+          clang -O3 -DNDEBUG -std=c11 \
+            -I"${FIO_DIR}" -I"${FIO_DIR}/fiobj" -I"${FIO_DIR}/http" -I"${FIO_DIR}/cli" \
+            -I"${FIO_DIR}/redis" -I"${FIO_DIR}/tls" \
+            $(find "${FIO_DIR}" -name '*.c' ! -name '*tls*' ! -name '*openssl*') \
+            benchmarks/arena/facilio/main.c \
+            -pthread -lm -o benchmarks/arena/facilio/build/bench_facilio
+
+      - name: Build may_minihttp (Rust)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/may_minihttp/Cargo.toml
+
       - name: Build Actix-web (Rust)
         run: |
           cargo build --release --manifest-path benchmarks/arena/actix/Cargo.toml
