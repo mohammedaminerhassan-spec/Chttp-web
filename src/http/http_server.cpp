@@ -470,13 +470,13 @@ void HttpServer::serve_worker(Worker* w) noexcept {
                 DateCache::refresh();
                 w->date_sec_cached = DateCache::current_sec();
             }
+            // Publish plain hot-path counters every 64 polls / timeout for stats() readers.
+            w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+            w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+            w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+            w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+            w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         }
-        // Publish plain hot-path counters once per batch for stats() readers.
-        w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
-        w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
-        w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
-        w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
-        w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         // A slot may have freed (close in the batch above): drain the accept
         // backlog that EPOLLET will not re-notify for already-queued conns.
         if (w->accept_deferred && w->conn_pool.available() > 0) {
@@ -487,6 +487,11 @@ void HttpServer::serve_worker(Worker* w) noexcept {
     // Graceful drain: flush what we can, then FIN+close every live conn
     // (instead of leaking fds in the pool slab at shutdown).
     drain_worker_conns(w);
+    w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+    w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+    w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+    w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+    w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
 }
 
 void HttpServer::drain_worker_conns(Worker* w) noexcept {
@@ -783,36 +788,50 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
     }
 #endif
 
-    // Fast path: direct non-blocking send with ZERO allocation!
+    // Fast path: single non-blocking send with ZERO allocation!
     const auto* ptr = static_cast<const std::uint8_t*>(data);
-    std::size_t sent_total = 0;
-    while (sent_total < len) {
-        std::size_t nsent = 0;
-        IoResult r = conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
-        if (r == IoResult::Ok) {
-            sent_total += nsent;
-            w->bytes_out_plain += nsent;
-        } else if (r == IoResult::WouldBlock) {
-            const std::size_t rem = len - sent_total;
-            // Allocate pending_tx ON DEMAND only when socket buffer is full!
-            // Queue regardless of size (a single response may exceed the cap);
-            // read backpressure bounds further generation (see process_http).
-            if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
-            if (CHTTP_UNLIKELY(!conn->pending_tx)) {
-                conn->state = ConnState::Closing;
-                return false;
-            }
-            conn->pending_tx->assign(reinterpret_cast<const char*>(ptr + sent_total), rem);
-            conn->tx_offset = 0;
-            if (rem > cfg_.max_pending_tx) conn->read_paused = true;
-            conn_want_write(conn);
+    const int fd = conn->sock.native_handle();
+    if (CHTTP_LIKELY(fd >= 0)) {
+        const ssize_t n = ::send(fd, ptr, len, MSG_NOSIGNAL);
+        if (CHTTP_LIKELY(n == static_cast<ssize_t>(len))) {
+            w->bytes_out_plain += len;
             return true;
-        } else {
+        }
+        std::size_t sent_total = 0;
+        if (n > 0) {
+            sent_total = static_cast<std::size_t>(n);
+            w->bytes_out_plain += sent_total;
+        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             conn->state = ConnState::Closing;
             return false;
         }
+        while (sent_total < len) {
+            std::size_t nsent = 0;
+            IoResult r = conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
+            if (r == IoResult::Ok) {
+                sent_total += nsent;
+                w->bytes_out_plain += nsent;
+            } else if (r == IoResult::WouldBlock) {
+                const std::size_t rem = len - sent_total;
+                if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
+                if (CHTTP_UNLIKELY(!conn->pending_tx)) {
+                    conn->state = ConnState::Closing;
+                    return false;
+                }
+                conn->pending_tx->assign(reinterpret_cast<const char*>(ptr + sent_total), rem);
+                conn->tx_offset = 0;
+                if (rem > cfg_.max_pending_tx) conn->read_paused = true;
+                conn_want_write(conn);
+                return true;
+            } else {
+                conn->state = ConnState::Closing;
+                return false;
+            }
+        }
+        return true;
     }
-    return true;
+    conn->state = ConnState::Closing;
+    return false;
 }
 
 bool HttpServer::write_or_queue(Connection* conn, const void* data, std::size_t len) noexcept {
