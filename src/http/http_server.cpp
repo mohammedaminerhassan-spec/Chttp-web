@@ -470,13 +470,13 @@ void HttpServer::serve_worker(Worker* w) noexcept {
                 DateCache::refresh();
                 w->date_sec_cached = DateCache::current_sec();
             }
-            // Publish plain hot-path counters every 64 polls / timeout for stats() readers.
-            w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
-            w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
-            w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
-            w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
-            w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         }
+        // Publish plain hot-path counters once per batch for stats() readers.
+        w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+        w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+        w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+        w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+        w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         // A slot may have freed (close in the batch above): drain the accept
         // backlog that EPOLLET will not re-notify for already-queued conns.
         if (w->accept_deferred && w->conn_pool.available() > 0) {
