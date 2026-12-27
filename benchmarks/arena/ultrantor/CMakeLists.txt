@@ -23,4 +23,7 @@ target_include_directories(bench_ultrantor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(bench_ultrantor PRIVATE Drogon::Drogon)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(bench_ultrantor PRIVATE $<$<CONFIG:Release>:-O3>)
+    # drogon-web leaves dead refs to ORM (HealthCheck::makeDbChecker) and HTTP/3
+    # (HttpClientImpl::sendRequestInLoop) when built with BUILD_ORM=OFF / HTTP3=OFF.
+    target_link_options(bench_ultrantor PRIVATE -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-in-object-files)
 endif()
