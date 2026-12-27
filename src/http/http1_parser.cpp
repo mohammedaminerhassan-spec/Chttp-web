@@ -242,41 +242,39 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     if (len >= 32) {
         const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
         const int cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('\r')));
-        if (cr_mask != 0) {
+        if (CHTTP_LIKELY(cr_mask != 0)) {
             const std::size_t cr_pos = static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(cr_mask)));
             const int sp_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(' ')));
-            const unsigned sp_before = static_cast<unsigned>(sp_mask) &
-                                       (cr_pos >= 32 ? 0xFFFFFFFFu : ((1u << cr_pos) - 1u));
-            if (cr_pos + 1 < len && data[cr_pos + 1] == '\n' && std::popcount(sp_before) >= 2) {
+            const unsigned sp_before = static_cast<unsigned>(sp_mask) & ((1u << cr_pos) - 1u);
+            const unsigned sp_rest = sp_before & (sp_before - 1u);
+            if (CHTTP_LIKELY(cr_pos + 1 < len && data[cr_pos + 1] == '\n' && sp_before != 0 && sp_rest != 0)) {
                 const std::size_t sp1_pos = static_cast<std::size_t>(std::countr_zero(sp_before));
-                const unsigned sp_rest = sp_before & (sp_before - 1u);
                 // countr_zero(sp_rest) is already the absolute bit offset from `data`.
                 const std::size_t sp2_pos = static_cast<std::size_t>(std::countr_zero(sp_rest));
                 const std::size_t target_len = sp2_pos - sp1_pos - 1;
                 const std::size_t ver_off = sp2_pos + 1;
                 const std::size_t ver_len = cr_pos - ver_off;
-                const HttpMethod m = (sp1_pos == 3 && data[0] == 'G' && data[1] == 'E' && data[2] == 'T')
+                const HttpMethod m = (CHTTP_LIKELY(sp1_pos == 3 && data[0] == 'G' && data[1] == 'E' && data[2] == 'T'))
                                          ? HttpMethod::GET
                                          : parse_method({data, sp1_pos});
                 std::uint64_t ver_word = 0;
-                if (ver_len == 8) std::memcpy(&ver_word, data + ver_off, 8);
+                if (CHTTP_LIKELY(ver_len == 8)) std::memcpy(&ver_word, data + ver_off, 8);
                 const bool is11 = (std::endian::native == std::endian::little)
                                       ? (ver_len == 8 && ver_word == 0x312E312F50545448ULL) // "HTTP/1.1"
                                       : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0);
                 const bool is10 = !is11 && ((std::endian::native == std::endian::little)
                                       ? (ver_len == 8 && ver_word == 0x302E312F50545448ULL) // "HTTP/1.0"
                                       : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0));
-                if (m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10)) {
+                if (CHTTP_LIKELY(m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10))) {
                     out.method = m;
                     out.target = {data + sp1_pos + 1, target_len};
                     const int q_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('?')));
-                    // '?' must lie strictly between sp1 and sp2 (inside target).
-                    const unsigned q_range = ((sp2_pos >= 32 ? 0xFFFFFFFFu : ((1u << sp2_pos) - 1u)) &
-                                              ~(sp1_pos + 1 >= 32 ? 0xFFFFFFFFu : ((1u << (sp1_pos + 1)) - 1u)));
-                    const unsigned q_bits = static_cast<unsigned>(q_mask) & q_range;
-                    if (q_bits != 0) {
-                        const std::size_t q_pos = static_cast<std::size_t>(std::countr_zero(q_bits));
-                        if (q_pos > sp1_pos && q_pos < sp2_pos) {
+                    if (CHTTP_UNLIKELY(q_mask != 0)) {
+                        // '?' must lie strictly between sp1 and sp2 (inside target).
+                        const unsigned q_range = ((1u << sp2_pos) - 1u) & ~((1u << (sp1_pos + 1)) - 1u);
+                        const unsigned q_bits = static_cast<unsigned>(q_mask) & q_range;
+                        if (q_bits != 0) {
+                            const std::size_t q_pos = static_cast<std::size_t>(std::countr_zero(q_bits));
                             const std::size_t qrel = q_pos - (sp1_pos + 1);
                             out.path  = out.target.substr(0, qrel);
                             out.query = out.target.substr(qrel + 1);

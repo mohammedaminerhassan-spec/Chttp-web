@@ -14,16 +14,20 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../.." "${CMAKE_CURRENT_BINARY_
 
 add_executable(bench_chttp main.cpp)
 target_link_libraries(bench_chttp PRIVATE chttp)
+option(CHTTP_STATIC_MUSL "Build with musl/lld-compatible static link flags" OFF)
+
 # GCC: -flto=auto parallelizes LTRANS (silences serial-compilation note).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set(BENCH_LTO_FLAG -flto=auto)
 else()
     set(BENCH_LTO_FLAG -flto)
 endif()
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:${BENCH_LTO_FLAG}>)
     target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-O3 ${BENCH_LTO_FLAG}>)
     target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:${BENCH_LTO_FLAG}>)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-O3>)
 endif()
 
 # Fully static binary on Linux: no ld.so/libstdc++.so faulted pages at idle
@@ -32,12 +36,11 @@ endif()
 # from the static binary. -w silences glibc's benign static getaddrinfo
 # linker warning (bfd ld has no --no-warn long form; the numeric fast path
 # in socket.cpp means the fallback is never taken for IP literals).
-option(CHTTP_STATIC_MUSL "Build with musl/lld-compatible static link flags" OFF)
-
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-z,noseparate-code>)
-    if(NOT CHTTP_STATIC_MUSL)
-        target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-Wl,-w>)
+    if(CHTTP_STATIC_MUSL)
+        target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections>)
+    else()
+        target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-z,noseparate-code -Wl,-w>)
     endif()
     if(CHTTP_MINIMAL_RAM)
         target_link_options(bench_chttp PRIVATE $<$<CONFIG:Release>:-Wl,-s>)

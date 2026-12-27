@@ -78,33 +78,42 @@ jobs:
             printf '#!/usr/bin/env bash\nexec zig ar "$@"\n' > /tmp/zig-ar
             printf '#!/usr/bin/env bash\nexec zig ranlib "$@"\n' > /tmp/zig-ranlib
             chmod +x /tmp/zig-cc /tmp/zig-cxx /tmp/zig-ar /tmp/zig-ranlib
-            rm -rf benchmarks/arena/chttp/build
-            if cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-              -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_COMPILER=/tmp/zig-cc \
-              -DCMAKE_CXX_COMPILER=/tmp/zig-cxx \
-              -DCMAKE_AR=/tmp/zig-ar \
-              -DCMAKE_RANLIB=/tmp/zig-ranlib \
-              -DCMAKE_C_FLAGS="-march=x86-64-v3" \
-              -DCMAKE_CXX_FLAGS="-march=x86-64-v3" \
-              -DCHTTP_NATIVE_ARCH=OFF \
-              -DCHTTP_ENABLE_URING=OFF \
-              -DCHTTP_STATIC_MUSL=ON && \
-              cmake --build benchmarks/arena/chttp/build --parallel; then
-              PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
-              spid=$!
-              for _ in $(seq 1 30); do
-                if curl -sf "http://127.0.0.1:18124/plaintext" >/dev/null 2>&1; then
-                  if curl -sf "http://127.0.0.1:18124/json" | grep -q "Hello, World!"; then
-                    MUSL_OK=1
+            for LTO_MODE in ON OFF; do
+              echo "==> Trying static musl build via zig c++ (CHTTP_ENABLE_LTO=${LTO_MODE})"
+              rm -rf benchmarks/arena/chttp/build
+              if cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
+                -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_C_COMPILER=/tmp/zig-cc \
+                -DCMAKE_CXX_COMPILER=/tmp/zig-cxx \
+                -DCMAKE_AR=/tmp/zig-ar \
+                -DCMAKE_RANLIB=/tmp/zig-ranlib \
+                -DCMAKE_C_FLAGS="-march=x86-64-v3" \
+                -DCMAKE_CXX_FLAGS="-march=x86-64-v3" \
+                -DCHTTP_NATIVE_ARCH=OFF \
+                -DCHTTP_ENABLE_LTO="${LTO_MODE}" \
+                -DCHTTP_ENABLE_URING=OFF \
+                -DCHTTP_STATIC_MUSL=ON && \
+                cmake --build benchmarks/arena/chttp/build --parallel; then
+                PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+                spid=$!
+                for _ in $(seq 1 30); do
+                  if curl -sf "http://127.0.0.1:18124/plaintext" >/dev/null 2>&1; then
+                    if curl -sf "http://127.0.0.1:18124/json" | grep -q "Hello, World!"; then
+                      MUSL_OK=1
+                    fi
+                    break
                   fi
-                  break
+                  sleep 0.1
+                done
+                if [ "$MUSL_OK" = "1" ]; then
+                  echo "==> musl smoke test PASSED (VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
                 fi
-                sleep 0.1
-              done
-              kill "$spid" 2>/dev/null || true
-              wait "$spid" 2>/dev/null || true
-            fi
+                kill "$spid" 2>/dev/null || true
+                wait "$spid" 2>/dev/null || true
+                if [ "$MUSL_OK" = "1" ]; then break; fi
+              fi
+              echo "::warning::musl build failed with CHTTP_ENABLE_LTO=${LTO_MODE}"
+            done
           fi
           if [ "$MUSL_OK" = "1" ]; then
             echo "Built Chttp-web with static musl + libc++ (minimal RSS)"
