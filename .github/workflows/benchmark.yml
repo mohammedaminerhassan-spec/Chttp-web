@@ -47,6 +47,12 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Setup Java 21 (for Vert.x)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Build Chttp-web (clang++ PGO train + static)
         run: |
           set -e
@@ -148,6 +154,12 @@ jobs:
         continue-on-error: true
         run: |
           dotnet publish benchmarks/arena/kestrel/bench_kestrel.csproj -c Release -o benchmarks/arena/kestrel/out
+
+      - name: Build Vert.x (Java 21)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/vertx && mvn -B -q -DskipTests package)
+          chmod +x benchmarks/arena/vertx/run_vertx.sh
 
       - name: Prepare Bun, nginx & H2O runners
         run: |

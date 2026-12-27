@@ -22,6 +22,7 @@ FRAMEWORKS=(
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
   "fasthttp (Go)|${SCRIPT_DIR}/fasthttp/bench_fasthttp|"
   "Kestrel (.NET 8)|${SCRIPT_DIR}/kestrel/out/bench_kestrel|"
+  "Vert.x (Java 21)|${SCRIPT_DIR}/vertx/run_vertx.sh|"
   "Bun (JS)|${SCRIPT_DIR}/bun/run_bun.sh|"
   "xitca-web (Rust)|${SCRIPT_DIR}/xitca/target/release/bench_xitca|"
   "may_minihttp (Rust)|${SCRIPT_DIR}/may_minihttp/target/release/bench_may_minihttp|"
