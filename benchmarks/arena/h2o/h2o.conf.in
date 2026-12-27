@@ -1,0 +1,22 @@
+num-threads: __THREADS__
+http1-request-timeout: 30
+http1-upgrade-to-http2: OFF
+server-name: ""
+send-server-name: OFF
+access-log: /dev/null
+error-log: /dev/null
+pid-file: /tmp/chttp_arena_h2o___PORT__.pid
+
+listen:
+  host: 127.0.0.1
+  port: __PORT__
+
+hosts:
+  "127.0.0.1:__PORT__":
+    paths:
+      "/plaintext":
+        file.file: /tmp/chttp_arena_h2o_doc/plaintext
+        header.set: "content-type: text/plain; charset=utf-8"
+      "/json":
+        file.file: /tmp/chttp_arena_h2o_doc/json
+        header.set: "content-type: application/json"

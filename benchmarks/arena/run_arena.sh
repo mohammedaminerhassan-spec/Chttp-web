@@ -16,6 +16,7 @@ FRAMEWORKS=(
   "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Lwan (C)|${SCRIPT_DIR}/lwan/build/bench_lwan|"
+  "H2O (C)|${SCRIPT_DIR}/h2o/run_h2o.sh|"
   "nginx (C)|${SCRIPT_DIR}/nginx/run_nginx.sh|"
   "facil.io (C)|${SCRIPT_DIR}/facilio/build/bench_facilio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
