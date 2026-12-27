@@ -74,6 +74,15 @@ public:
         return instance;
     }
 
+    // Zero-copy parse for buffers that already carry SIMDJSON_PADDING slack
+    // after `len` (e.g. the server's per-worker recv buffer end / a padded
+    // arena): no copy into padded_buf_. The caller guarantees `capacity`
+    // includes the padding and that `data` stays alive during iteration.
+    [[nodiscard]] static simdjson::simdjson_result<simdjson::ondemand::document>
+    thread_local_parse_padded(const char* data, std::size_t len, std::size_t capacity) noexcept {
+        return thread_local_instance().parse_padded(data, len, capacity);
+    }
+
     // Owning return: simdjson's name() returns a temporary std::string, so a
     // const char* into it would dangle (clang -Wreturn-stack-address caught
     // this). Callers use .c_str() on the returned temporary.

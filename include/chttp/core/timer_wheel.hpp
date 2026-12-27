@@ -76,10 +76,13 @@ public:
 
         std::uint64_t steps = (now_ms - last_now_ms_) / tick_ms_;
         if (steps == 0) return 0;
+        // Cap BEFORE advancing last_now_ms_: if the loop was stalled for
+        // >1 wheel span, only walk one span now and keep the remainder
+        // accounted for the next tick (instead of skipping buckets).
+        if (steps > kWheelSlots) steps = kWheelSlots;
         last_now_ms_ += steps * tick_ms_;
 
         std::size_t fired = 0;
-        if (steps > kWheelSlots) steps = kWheelSlots;
 
         for (std::uint64_t s = 0; s < steps; ++s) {
             current_tick_ = (current_tick_ + 1) & kWheelMask;

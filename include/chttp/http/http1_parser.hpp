@@ -37,6 +37,75 @@ public:
     // Decode HTTP/1.1 chunked transfer-encoding payload into `dst`.
     [[nodiscard]] static ParseResult decode_chunked(std::string_view src, char* dst, std::size_t dst_cap,
                                                     std::size_t& out_decoded, std::size_t& out_consumed) noexcept;
+
+    // ========================================================================
+    // Incremental (resumable) request parser for split/drip-fed requests.
+    // State stores only offsets into the caller's accumulated buffer (which
+    // may reallocate between feeds — offsets stay valid), so a request
+    // arriving byte-by-byte costs O(line) work per chunk instead of the
+    // O(n^2) full-reparse of the stateless API. Already-parsed header lines
+    // are never rescanned. On Complete, `out` views point into THIS feed's
+    // buffer. Chunked requests are reported Complete at the header block
+    // (body = remaining bytes) so callers can fall back to decode_chunked.
+    // ========================================================================
+    struct HeaderOff {
+        std::uint32_t name_off = 0;
+        std::uint32_t name_len = 0;
+        std::uint32_t val_off  = 0;
+        std::uint32_t val_len  = 0;
+    };
+
+    struct IncrementalState {
+        std::uint8_t stage = 0; // 0=request line, 1=headers, 2=body
+        std::size_t  pos = 0;   // resume offset (current header line start)
+        bool         line_done = false;
+        HttpMethod   method = HttpMethod::UNKNOWN;
+        std::uint8_t minor_version = 1;
+        bool         keep_alive = true;
+        bool         chunked = false;
+        bool         is_websocket = false;
+        std::size_t  content_length = 0;
+        std::uint32_t target_off = 0, target_len = 0;
+        std::uint32_t path_off = 0, path_len = 0;
+        std::uint32_t query_off = 0, query_len = 0;
+        std::uint32_t header_end = 0;
+        bool         has_host = false;
+        bool         has_cl = false;
+        bool         has_te = false;
+        bool         headers_done = false;
+        bool         expect_100 = false;
+        struct OffList {
+            HeaderOff items[kMaxHeaders]{};
+            std::size_t count = 0;
+            void clear() noexcept { count = 0; }
+            [[nodiscard]] bool push(HeaderOff h) noexcept {
+                if (count >= kMaxHeaders) return false;
+                items[count++] = h;
+                return true;
+            }
+        };
+        OffList      headers;
+
+        void reset() noexcept {
+            stage = 0;
+            pos = 0;
+            line_done = false;
+            method = HttpMethod::UNKNOWN;
+            minor_version = 1;
+            keep_alive = true;
+            chunked = false;
+            is_websocket = false;
+            content_length = 0;
+            target_off = target_len = path_off = path_len = query_off = query_len = 0;
+            header_end = 0;
+            has_host = has_cl = has_te = headers_done = expect_100 = false;
+            headers.clear();
+        }
+    };
+
+    [[nodiscard]] static ParseResult parse_request_incremental(std::string_view buf, HttpRequest& out,
+                                                               std::size_t& consumed,
+                                                               IncrementalState& st) noexcept;
 };
 
 } // namespace chttp

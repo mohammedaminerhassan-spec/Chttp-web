@@ -2,26 +2,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <version>
 
 // ============================================================================
-// Platform & Architecture Detection
+// Platform: Linux only (epoll / io_uring). Chttp targets Linux servers
+// (Oracle Cloud free tier: x86_64 E2 / ARM64 Ampere A1) exclusively —
+// there is intentionally no Windows/macOS backend.
 // ============================================================================
-#if defined(_WIN32) || defined(_WIN64)
-  #define CHTTP_PLATFORM_WINDOWS 1
-#elif defined(__linux__)
-  #define CHTTP_PLATFORM_LINUX 1
-#elif defined(__APPLE__)
-  #define CHTTP_PLATFORM_MACOS 1
+#if !defined(__linux__)
+  #error "Chttp requires Linux (__linux__ not defined)"
 #endif
+#define CHTTP_PLATFORM_LINUX 1
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__)
   #define CHTTP_ARCH_X64 1
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif defined(__aarch64__)
   #define CHTTP_ARCH_ARM64 1
 #endif
 
 // ============================================================================
-// Compiler Hints & Hot-Path Macros
+// Compiler Hints & Hot-Path Macros (GCC / Clang)
 // ============================================================================
 #if defined(__GNUC__) || defined(__clang__)
   #define CHTTP_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -34,17 +35,6 @@
   #define CHTTP_PREFETCH_R(addr) __builtin_prefetch((addr), 0, 3)
   #define CHTTP_PREFETCH_W(addr) __builtin_prefetch((addr), 1, 3)
   #define CHTTP_UNREACHABLE() __builtin_unreachable()
-#elif defined(_MSC_VER)
-  #define CHTTP_LIKELY(x)   (x)
-  #define CHTTP_UNLIKELY(x) (x)
-  #define CHTTP_FORCE_INLINE __forceinline
-  #define CHTTP_NOINLINE    __declspec(noinline)
-  #define CHTTP_HOT
-  #define CHTTP_COLD
-  #define CHTTP_RESTRICT    __restrict
-  #define CHTTP_PREFETCH_R(addr) (void)(addr)
-  #define CHTTP_PREFETCH_W(addr) (void)(addr)
-  #define CHTTP_UNREACHABLE() __assume(0)
 #else
   #define CHTTP_LIKELY(x)   (x)
   #define CHTTP_UNLIKELY(x) (x)
@@ -63,7 +53,14 @@
 // ============================================================================
 namespace chttp {
 
-inline constexpr std::size_t kCacheLineSize      = 64;
+// Prefer the ABI destructive-interference size (128 on Apple-silo / some ARM,
+// 64 on x86_64 and Neoverse/Ampere); fall back to the universal 64 B line.
+#if defined(__cpp_lib_hardware_interference_size) && __cpp_lib_hardware_interference_size >= 201703L
+inline constexpr std::size_t kCacheLineSize = std::hardware_destructive_interference_size;
+#else
+inline constexpr std::size_t kCacheLineSize = 64;
+#endif
+
 inline constexpr std::size_t kPageSize           = 4096;
 inline constexpr std::size_t kDefaultArenaSize   = 8192;   // 8 KB per request arena
 inline constexpr std::size_t kDefaultRecvBufSize = 16384;  // 16 KB power-of-2 ring buffer

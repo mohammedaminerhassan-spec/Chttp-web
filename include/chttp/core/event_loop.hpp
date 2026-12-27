@@ -22,11 +22,15 @@ enum EventFlags : std::uint32_t {
 using EventCallback = void (*)(chttp_socket_t fd, std::uint32_t events, void* user_data) noexcept;
 
 // ============================================================================
-// High-Performance Thread-Per-Core EventLoop (Reactor)
-// ----------------------------------------------------------------------------
-// - Linux: epoll (edge-triggered ready) / io_uring extension hook
-// - Windows: WSAPoll compact flat array (zero heap alloc per poll iteration!)
-// - Integrated O(1) TimerWheel with zero allocations on hot path
+// Thread-per-core Linux epoll reactor (edge-triggered + spin-before-block).
+//
+// Registration is handle-based: add() returns an opaque 64-bit handle
+// (generation<<32 | slot) that stays valid for modify/remove even if the
+// entry table grows. The kernel readiness word carries the handle, so
+// dispatch never needs an fd->index array (no cache-miss lookup, no
+// resize-by-fd blowup). Handles are generation-checked: a stale handle
+// (connection closed and slot reused) is rejected instead of corrupting
+// the new registration.
 // ============================================================================
 class alignas(kCacheLineSize) EventLoop {
 public:
@@ -36,12 +40,16 @@ public:
     EventLoop(const EventLoop&) = delete;
     EventLoop& operator=(const EventLoop&) = delete;
 
-    bool add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, void* user_data) noexcept;
-    bool modify(chttp_socket_t fd, std::uint32_t events) noexcept;
-    bool remove(chttp_socket_t fd) noexcept;
+    // Returns a non-zero handle, or 0 on failure.
+    [[nodiscard]] std::uint64_t add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, void* user_data) noexcept;
+    bool modify_handle(std::uint64_t handle, std::uint32_t events) noexcept;
+    bool remove_handle(std::uint64_t handle) noexcept;
 
-    // Poll once with timeout_ms; returns number of events dispatched
+    // Poll once with timeout_ms; returns number of events dispatched.
+    // `now_ms_hint` (0 = read the clock) is forwarded to the timer wheel;
+    // callers with a cached clock should also tick() after refreshing it.
     int poll_once(int timeout_ms = 10, std::uint64_t now_ms_hint = 0) noexcept;
+    void tick_timers(std::uint64_t now_ms) noexcept { timers_.tick(now_ms); }
 
     // Run until stop() is called
     void run() noexcept;
@@ -49,7 +57,7 @@ public:
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     [[nodiscard]] TimerWheel& timers() noexcept { return timers_; }
-    [[nodiscard]] std::size_t active_fds() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t active_fds() const noexcept { return active_count_; }
     void set_spin_iters(int n) noexcept { spin_iters_ = n < 0 ? 0 : n; }
 
 private:
@@ -58,19 +66,31 @@ private:
         std::uint32_t  events    = 0;
         EventCallback  cb        = nullptr;
         void*          user_data = nullptr;
+        std::uint32_t  gen       = 1;
+        bool           in_use    = false;
     };
 
-    std::atomic<bool>    running_{false};
-    [[maybe_unused]] std::size_t max_fds_; // used by the Windows WSAPoll path only
-    TimerWheel           timers_;
-    std::vector<FdEntry> entries_;
-    [[maybe_unused]] int  spin_iters_ = 32; // Linux spin-before-block budget (measured best on 4-core arena)
-    [[maybe_unused]] bool had_events_ = false; // arms the Linux spin-before-block window
+    [[nodiscard]] static std::uint64_t make_handle(std::uint32_t slot, std::uint32_t gen) noexcept {
+        return (static_cast<std::uint64_t>(gen) << 32) | static_cast<std::uint64_t>(slot);
+    }
+    [[nodiscard]] FdEntry* lookup(std::uint64_t handle) noexcept {
+        const std::uint32_t slot = static_cast<std::uint32_t>(handle & 0xFFFFFFFFu);
+        const std::uint32_t gen = static_cast<std::uint32_t>(handle >> 32);
+        if (slot >= slots_.size()) return nullptr;
+        FdEntry& e = slots_[slot];
+        if (!e.in_use || e.gen != gen) return nullptr;
+        return &e;
+    }
 
-#if defined(CHTTP_PLATFORM_LINUX)
-    int              epoll_fd_ = -1;
-    std::vector<int> fd_to_idx_;
-#endif
+    std::atomic<bool>     running_{false};
+    TimerWheel            timers_;
+    std::vector<FdEntry>  slots_;
+    std::vector<std::uint32_t> free_slots_;
+    std::size_t           active_count_ = 0;
+    int                   spin_iters_ = 32;
+    bool                  had_events_ = false;
+
+    int epoll_fd_ = -1;
 };
 
 } // namespace chttp

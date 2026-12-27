@@ -10,8 +10,29 @@
 
 #if defined(__AVX2__)
   #include <immintrin.h>
-#elif defined(__SSE2__) || defined(_M_X64)
+#elif defined(__SSE2__)
   #include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+  #include <arm_neon.h>
+#endif
+
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(__AVX2__) && !defined(__SSE2__)
+// First set byte index in a NEON 0xFF/0x00 compare mask (16 lanes).
+[[nodiscard]] CHTTP_FORCE_INLINE std::size_t neon_first_set(const std::uint8_t tmp[16]) noexcept {
+    std::uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, tmp, 8);
+    std::memcpy(&hi, tmp + 8, 8);
+    const std::uint64_t lom = lo & 0x8080808080808080ULL;
+    if (lom != 0) return static_cast<std::size_t>(std::countr_zero(lom)) >> 3;
+    const std::uint64_t him = hi & 0x8080808080808080ULL;
+    return 8 + (static_cast<std::size_t>(std::countr_zero(him)) >> 3);
+}
+CHTTP_FORCE_INLINE bool neon_any_set(const std::uint8_t tmp[16]) noexcept {
+    std::uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, tmp, 8);
+    std::memcpy(&hi, tmp + 8, 8);
+    return ((lo | hi) & 0x8080808080808080ULL) != 0;
+}
 #endif
 
 namespace chttp::simd {
@@ -33,7 +54,7 @@ namespace chttp::simd {
             i += 32;
         }
     }
-#elif defined(__SSE2__) || defined(_M_X64)
+#elif defined(__SSE2__)
     if (CHTTP_LIKELY(len >= 16)) {
         const __m128i needle = _mm_set1_epi8(target);
         while (i + 16 <= len) {
@@ -41,6 +62,20 @@ namespace chttp::simd {
             const int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, needle));
             if (mask != 0) {
                 return ptr + i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+            }
+            i += 16;
+        }
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (CHTTP_LIKELY(len >= 16)) {
+        const uint8x16_t needle = vdupq_n_u8(static_cast<std::uint8_t>(target));
+        while (i + 16 <= len) {
+            const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const std::uint8_t*>(ptr + i));
+            const uint8x16_t eq = vceqq_u8(chunk, needle);
+            std::uint8_t tmp[16];
+            vst1q_u8(tmp, eq);
+            if (neon_any_set(tmp)) {
+                return ptr + i + neon_first_set(tmp);
             }
             i += 16;
         }
@@ -86,7 +121,7 @@ namespace chttp::simd {
             i += 32;
         }
     }
-#elif defined(__SSE2__) || defined(_M_X64)
+#elif defined(__SSE2__)
     if (CHTTP_LIKELY(len >= 16)) {
         const __m128i na = _mm_set1_epi8(a);
         const __m128i nb = _mm_set1_epi8(b);
@@ -95,6 +130,19 @@ namespace chttp::simd {
             const __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(chunk, na),
                                             _mm_cmpeq_epi8(chunk, nb));
             if (_mm_movemask_epi8(eq) != 0) return true;
+            i += 16;
+        }
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (CHTTP_LIKELY(len >= 16)) {
+        const uint8x16_t na = vdupq_n_u8(static_cast<std::uint8_t>(a));
+        const uint8x16_t nb = vdupq_n_u8(static_cast<std::uint8_t>(b));
+        while (i + 16 <= len) {
+            const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const std::uint8_t*>(ptr + i));
+            const uint8x16_t eq = vorrq_u8(vceqq_u8(chunk, na), vceqq_u8(chunk, nb));
+            std::uint8_t tmp[16];
+            vst1q_u8(tmp, eq);
+            if (neon_any_set(tmp)) return true;
             i += 16;
         }
     }
@@ -195,7 +243,7 @@ CHTTP_FORCE_INLINE void to_lower_inplace(char* data, std::size_t len) noexcept {
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i), lowered);
         i += 32;
     }
-#elif defined(__SSE2__) || defined(_M_X64)
+#elif defined(__SSE2__)
     const __m128i a_minus_1 = _mm_set1_epi8('A' - 1);
     const __m128i z_plus_1  = _mm_set1_epi8('Z' + 1);
     const __m128i diff      = _mm_set1_epi8(32);
@@ -206,6 +254,19 @@ CHTTP_FORCE_INLINE void to_lower_inplace(char* data, std::size_t len) noexcept {
         __m128i is_upper = _mm_and_si128(gt_a, lt_z);
         __m128i lowered = _mm_add_epi8(v, _mm_and_si128(is_upper, diff));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i), lowered);
+        i += 16;
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x16_t a_minus_1 = vdupq_n_u8(static_cast<std::uint8_t>('A' - 1));
+    const uint8x16_t zed      = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
+    const uint8x16_t diff     = vdupq_n_u8(32);
+    while (i + 16 <= len) {
+        uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + i));
+        const uint8x16_t gt_a = vcgtq_u8(v, a_minus_1);
+        const uint8x16_t le_z = vcleq_u8(v, zed);
+        const uint8x16_t is_upper = vandq_u8(gt_a, le_z);
+        const uint8x16_t lowered = vaddq_u8(v, vandq_u8(is_upper, diff));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(data + i), lowered);
         i += 16;
     }
 #endif
@@ -232,12 +293,25 @@ CHTTP_FORCE_INLINE void ws_xor_mask(std::uint8_t* data, std::size_t len, const s
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i), chunk);
         i += 32;
     }
-#elif defined(__SSE2__) || defined(_M_X64)
+#elif defined(__SSE2__)
     const __m128i mvec = _mm_set1_epi32(static_cast<int>(m32));
     while (i + 16 <= len) {
         __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
         chunk = _mm_xor_si128(chunk, mvec);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(data + i), chunk);
+        i += 16;
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    std::uint8_t mpat[16];
+    std::memcpy(mpat, mask, 4);
+    std::memcpy(mpat + 4, mask, 4);
+    std::memcpy(mpat + 8, mask, 4);
+    std::memcpy(mpat + 12, mask, 4);
+    const uint8x16_t mvec = vld1q_u8(mpat);
+    while (i + 16 <= len) {
+        uint8x16_t chunk = vld1q_u8(data + i);
+        chunk = veorq_u8(chunk, mvec);
+        vst1q_u8(data + i, chunk);
         i += 16;
     }
 #endif
@@ -275,6 +349,21 @@ CHTTP_FORCE_INLINE void ws_xor_mask(std::uint8_t* data, std::size_t len, const s
             return i + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
         }
         i += 32;
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const uint8x16_t quote = vdupq_n_u8('"');
+    const uint8x16_t slash = vdupq_n_u8('\\');
+    const uint8x16_t ctrl  = vdupq_n_u8(0x20);
+    while (i + 16 <= len) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(ptr + i));
+        const uint8x16_t hit = vorrq_u8(vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, slash)),
+                                        vcltq_u8(v, ctrl));
+        std::uint8_t tmp[16];
+        vst1q_u8(tmp, hit);
+        if (neon_any_set(tmp)) {
+            return i + neon_first_set(tmp);
+        }
+        i += 16;
     }
 #endif
     // SWAR tail / small-input path (JSON keys/values are usually <32 B):

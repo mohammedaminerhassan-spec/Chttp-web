@@ -1,9 +1,14 @@
 #include "chttp/http/router.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <system_error>
+#include <unordered_map>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace chttp {
 
@@ -84,7 +89,7 @@ void Router::add_impl(HttpMethod method, std::string_view pattern, RouteEntry en
 
     // Fast path: static route with no ':' or '*'
     if (pattern.find(':') == std::string_view::npos && pattern.find('*') == std::string_view::npos) {
-        table.static_routes[std::string(pattern)] = std::move(entry);
+        table.static_routes.insert(std::string(pattern), std::move(entry));
         return;
     }
 
@@ -145,6 +150,83 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             resp.text("Not Found", 404);
             return;
         }
+
+        // Per-worker mmap cache: first request for a file resolves +
+        // validates the canonical path and mmaps it (page-cache shared,
+        // zero-copy body view). Later requests cost one fstat on the
+        // already-open fd (immune to path-swap races) and serve straight
+        // from the mapping — no open/read syscalls, no string copies.
+        struct CachedFile {
+            int fd = -1;
+            const void* map = nullptr;
+            std::size_t len = 0;
+            std::int64_t mtime_sec = 0;
+            long mtime_nsec = 0;
+            const char* mime = nullptr;
+            CachedFile() noexcept = default;
+            CachedFile(const CachedFile&) = delete;
+            CachedFile& operator=(const CachedFile&) = delete;
+            CachedFile(CachedFile&& o) noexcept
+                : fd(o.fd), map(o.map), len(o.len), mtime_sec(o.mtime_sec),
+                  mtime_nsec(o.mtime_nsec), mime(o.mime) {
+                o.fd = -1; o.map = nullptr; o.len = 0;
+            }
+            CachedFile& operator=(CachedFile&& o) noexcept {
+                if (this != &o) {
+                    if (map) ::munmap(const_cast<void*>(map), len);
+                    if (fd >= 0) ::close(fd);
+                    fd = o.fd; map = o.map; len = o.len;
+                    mtime_sec = o.mtime_sec; mtime_nsec = o.mtime_nsec; mime = o.mime;
+                    o.fd = -1; o.map = nullptr; o.len = 0;
+                }
+                return *this;
+            }
+            ~CachedFile() noexcept {
+                if (map) ::munmap(const_cast<void*>(map), len);
+                if (fd >= 0) ::close(fd);
+            }
+        };
+        struct SvHash {
+            using is_transparent = void;
+            [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
+                return static_cast<std::size_t>(fnv1a_64(sv));
+            }
+            [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
+                return static_cast<std::size_t>(fnv1a_64(s));
+            }
+        };
+        thread_local std::unordered_map<std::string, CachedFile, SvHash, std::equal_to<>> cache;
+
+        auto respond = [&](const char* mime, const void* ptr, std::size_t len) {
+            resp.status_code = 200;
+            resp.content_type = mime;
+            resp.ct_ptr_ = mime;
+            resp.ct_kind_ = 255;
+            resp.body_owned.clear();
+            resp.body_writer = nullptr;
+            resp.body_writer_ctx = nullptr;
+            if (req.method == HttpMethod::HEAD) {
+                resp.body_view = {};
+                resp.content_length_override = len;
+                return;
+            }
+            resp.content_length_override.reset();
+            resp.body_view = len > 0 ? std::string_view(static_cast<const char*>(ptr), len)
+                                     : std::string_view{};
+        };
+
+        if (auto it = cache.find(rest); it != cache.end()) {
+            CachedFile& cf = it->second;
+            struct stat st {};
+            if (::fstat(cf.fd, &st) == 0 && static_cast<std::size_t>(st.st_size) == cf.len &&
+                static_cast<std::int64_t>(st.st_mtime) == cf.mtime_sec &&
+                st.st_mtim.tv_nsec == cf.mtime_nsec) {
+                respond(cf.mime, cf.map, cf.len);
+                return;
+            }
+            cache.erase(it); // stale (mtime/size changed or fd died): remap below
+        }
+
         std::error_code fec;
         const fs::path candidate = cfg->root / fs::path(std::string(rest));
         const fs::path canon = fs::canonical(candidate, fec);
@@ -159,34 +241,45 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             resp.text("Not Found", 404);
             return;
         }
-        const auto size = fs::file_size(canon, fec);
-        if (fec) {
+        const int fd = ::open(canon.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
             resp.text("Not Found", 404);
             return;
         }
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd);
+            resp.text("Not Found", 404);
+            return;
+        }
+        const std::size_t size = static_cast<std::size_t>(st.st_size);
         if (size > cfg->max_file_size) {
+            ::close(fd);
             resp.text("Payload Too Large", 413);
             return;
         }
-        resp.status_code  = 200;
-        resp.content_type = mime_for_extension(canon.extension().string());
-        if (req.method == HttpMethod::HEAD) {
-            resp.content_length_override = static_cast<std::size_t>(size);
-            return;
+        const void* map = nullptr;
+        if (size > 0) {
+            void* m = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED) {
+                ::close(fd);
+                resp.text("Internal Server Error", 500);
+                return;
+            }
+            map = m;
         }
-        std::ifstream in(canon, std::ios::binary);
-        if (!in) {
-            resp.text("Not Found", 404);
-            return;
-        }
-        std::string content;
-        content.resize(static_cast<std::size_t>(size));
-        if (size > 0 && !in.read(content.data(), static_cast<std::streamsize>(size))) {
-            resp.text("Internal Server Error", 500);
-            return;
-        }
-        resp.body_owned = std::move(content);
-        resp.body_view  = resp.body_owned;
+        if (cache.size() >= 1024) cache.clear();
+        const char* mime = mime_for_extension(canon.extension().string());
+        CachedFile cf;
+        cf.fd = fd;
+        cf.map = map;
+        cf.len = size;
+        cf.mtime_sec = static_cast<std::int64_t>(st.st_mtime);
+        cf.mtime_nsec = static_cast<long>(st.st_mtim.tv_nsec);
+        cf.mime = mime;
+        auto inserted = cache.emplace(std::string(rest), std::move(cf));
+        const CachedFile& stored = inserted.first->second;
+        respond(stored.mime, stored.map, stored.len);
     };
 
     add(HttpMethod::GET, pattern, handler);
@@ -233,7 +326,7 @@ bool Router::match_node(const TrieNode& node, std::string_view remaining,
     for (const auto& ch : node.children) {
         if (ch.is_param) {
             const std::size_t saved = params.size();
-            params.push_back(RouteParam{ch.segment, seg});
+            if (!params.push_back(RouteParam{ch.segment, seg})) return false; // >kMaxRouteParams
             if (match_node(ch, next_rem, params, out)) return true;
             while (params.size() > saved) params.pop_back();
         }
@@ -242,7 +335,7 @@ bool Router::match_node(const TrieNode& node, std::string_view remaining,
     // 3. Wildcard catch-all (*)
     for (const auto& ch : node.children) {
         if (ch.is_wildcard && ch.has_handler) {
-            params.push_back(RouteParam{"*", remaining});
+            if (!params.push_back(RouteParam{"*", remaining})) return false;
             out = &ch.entry;
             return true;
         }
@@ -260,29 +353,10 @@ const RouteEntry* Router::match_entry(HttpMethod method, std::string_view path,
     auto lookup = [&](HttpMethod m) -> const RouteEntry* {
         const auto& table = tables_[static_cast<std::size_t>(m)];
 
-        // O(1) zero-allocation transparent static route lookup with safe per-thread hot-route slot.
-        // One thread_local struct = one TLS base access instead of one per variable.
+        // Flat-table static lookup: one hash + contiguous probe, no TLS
+        // cache indirection needed.
         if (CHTTP_LIKELY(!table.static_routes.empty())) {
-            struct TlCache {
-                std::uint64_t       router_id = 0;
-                HttpMethod          method    = HttpMethod::UNKNOWN;
-                std::string_view    path{};
-                const RouteEntry*   entry     = nullptr;
-            };
-            thread_local TlCache tl;
-
-            if (CHTTP_LIKELY(tl.router_id == id_ && tl.method == m && tl.path == path && tl.entry != nullptr)) {
-                return tl.entry;
-            }
-
-            auto it = table.static_routes.find(path);
-            if (it != table.static_routes.end()) {
-                tl.router_id = id_;
-                tl.method    = m;
-                tl.path      = it->first;
-                tl.entry     = &it->second;
-                return &it->second;
-            }
+            if (const RouteEntry* e = table.static_routes.find(path)) return e;
         }
 
         if (table.root.children.empty()) return nullptr;

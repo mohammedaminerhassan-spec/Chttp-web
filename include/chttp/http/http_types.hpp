@@ -93,7 +93,7 @@ enum class HttpMethod : std::uint8_t {
         case 502: return "Bad Gateway";
         case 503: return "Service Unavailable";
         case 504: return "Gateway Timeout";
-        default:  return "OK";
+        default:  return "Unknown";
     }
 }
 

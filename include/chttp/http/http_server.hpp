@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -49,6 +50,11 @@ struct ServerConfig {
     int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
     int           busy_poll_us     = 0;              // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only, needs CAP_NET_ADMIN)
+    std::uint64_t header_timeout_ms = 10000;         // Slowloris guard: headers must complete within this (0 = off)
+    std::uint64_t request_timeout_ms = 60000;        // Absolute deadline from first partial byte to complete request (0 = off)
+    std::size_t   max_total_partial_bytes = 64 * 1024 * 1024; // Per-worker global budget for split-request buffers
+    int           sock_recv_buf    = 0;              // SO_RCVBUF on accepted sockets (0 = kernel default)
+    int           sock_send_buf    = 0;              // SO_SNDBUF on accepted sockets (0 = kernel default)
 };
 
 struct ServerStats {
@@ -135,6 +141,14 @@ private:
         bool                   ws_awaiting_pong = false;
         bool                   read_paused    = false; // backpressure: pending_tx too large, stop reading/processing
         bool                   expect_continue_sent = false; // 100-continue already answered for current request
+        // Incremental HTTP parser state (heap, pooled per worker; allocated
+        // only while a request is split across recv chunks).
+        Http1Parser::IncrementalState* inc = nullptr;
+        std::uint64_t          loop_handle    = 0; // EventLoop registration handle (generation-checked)
+        std::uint64_t          request_start_ms = 0; // first partial byte of current request (deadlines)
+        Connection*            list_prev      = nullptr; // intrusive active-conn list (graceful drain)
+        Connection*            list_next      = nullptr;
+        bool                   in_conn_list   = false;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
         bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn
@@ -178,7 +192,7 @@ private:
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     // Per-worker io_uring state (Linux only). Recv buffers are slices of one
     // lazily-touched slab: untouched slices cost 0 RSS, so peak memory grows
-    // only with actually-outstanding receives (max 256 x 4 KB per worker).
+    // only with actually-outstanding receives (max 1024 x 4 KB per worker).
     struct UringState {
         struct TxOp {
             Connection* conn = nullptr;
@@ -191,9 +205,9 @@ private:
         bool                  accept_pending  = false;
         bool                  timeout_pending = false;
         static constexpr int  kSliceSize      = 4096;
-        static constexpr int  kSliceCount     = 256;
+        static constexpr int  kSliceCount     = 1024;
         static constexpr int  kTxSliceSize    = 4096;
-        static constexpr int  kTxSliceCount   = 256;
+        static constexpr int  kTxSliceCount   = 1024;
         std::uint8_t*         slices          = nullptr; // lazily-touched recv slab
         std::uint8_t*         tx_slices       = nullptr; // lazily-touched send slab
         int                   free_slices[kSliceCount]{};
@@ -235,18 +249,77 @@ private:
         Arena                                     arena;
         ws::BroadcastHub                          ws_hub;
         std::string                               ws_reply_scratch;
+        // Reusable grow-only scratch for oversized responses (no malloc
+        // per large request after warmup; capacity = high-water mark).
+        std::string                               tx_scratch;
+        // Worker-owned TLS scratch (avoids 16 KB stack arrays per TLS event).
+        alignas(kCacheLineSize) std::uint8_t      tls_plain[16384];
+        alignas(kCacheLineSize) std::uint8_t      tls_enc[16384];
+        // Pooled split-request buffers + incremental parser states:
+        // capacities are retained across requests instead of malloc/free
+        // churn per split request.
+        std::vector<std::string*>                 free_partial_bufs;
+        std::vector<Http1Parser::IncrementalState*> free_inc_states;
+        std::size_t                               partial_bytes = 0; // logical bytes in checked-out partial buffers
+        Connection*                               conn_head = nullptr; // active connections (graceful drain on stop)
+
+        [[nodiscard]] std::string* acquire_partial_buf() noexcept {
+            if (!free_partial_bufs.empty()) {
+                std::string* p = free_partial_bufs.back();
+                free_partial_bufs.pop_back();
+                return p;
+            }
+            return new (std::nothrow) std::string();
+        }
+        void release_partial_buf(std::string* p) noexcept {
+            if (!p) return;
+            partial_bytes -= p->size();
+            p->clear();
+            if (p->capacity() > 262144) {
+                delete p; // return truly huge buffers to the OS
+            } else {
+                free_partial_bufs.push_back(p);
+            }
+        }
+        [[nodiscard]] Http1Parser::IncrementalState* acquire_inc_state() noexcept {
+            if (!free_inc_states.empty()) {
+                auto* s = free_inc_states.back();
+                free_inc_states.pop_back();
+                return s;
+            }
+            return new (std::nothrow) Http1Parser::IncrementalState();
+        }
+        void release_inc_state(Http1Parser::IncrementalState* s) noexcept {
+            if (!s) return;
+            s->reset();
+            if (free_inc_states.size() < 64) {
+                free_inc_states.push_back(s);
+            } else {
+                delete s;
+            }
+        }
+
         std::thread                               thread;
         std::uint64_t                             now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
         std::uint32_t                             poll_tick    = 0;
         bool                                      accept_deferred = false; // pool was full at last accept drain; retry when a slot frees
         std::uint64_t                             last_date_ms = 0;
+        std::int64_t                              date_sec_cached = -1; // DateCache sec, refreshed ~1/s (template sync)
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         std::unique_ptr<UringState> uring;
         bool                   uring_mode = false;
         std::vector<Connection*> deferred; // closed conns with SQEs in flight (slot freed at last CQE)
 #endif
 
-        // Single-writer atomic hot-path counters (relaxed load+store = zero lock prefix, zero data race!)
+        // Plain single-writer counters on the hot path (register/L1 plain
+        // increments, no atomic RMW); published to the atomics below every
+        // 64 polls for stats() readers.
+        std::uint64_t reqs_plain = 0;
+        std::uint64_t bytes_in_plain = 0;
+        std::uint64_t bytes_out_plain = 0;
+        std::uint64_t ws_in_plain = 0;
+        std::uint64_t ws_out_plain = 0;
+
         std::atomic<std::uint64_t> total_requests{0};
         std::atomic<std::uint64_t> total_bytes_in{0};
         std::atomic<std::uint64_t> total_bytes_out{0};
@@ -263,7 +336,7 @@ private:
             HttpMethod         method = HttpMethod::UNKNOWN;
             bool               valid  = false;
         };
-        RouteSlot route_cache[8];
+        RouteSlot route_cache[64];
 
         // Cached 200-response header template (prefix up to Content-Length
         // digits + suffix after them), synced strictly to DateCache::current_sec().
@@ -289,6 +362,11 @@ private:
             , send_buf(cfg.send_buf_size)
             , arena(cfg.arena_size) {
             loop.set_spin_iters(cfg.epoll_spin_iters);
+        }
+
+        ~Worker() noexcept {
+            for (auto* p : free_partial_bufs) delete p;
+            for (auto* s : free_inc_states) delete s;
         }
     };
 
@@ -327,6 +405,13 @@ private:
     bool drain_tls_tx(Connection* conn) noexcept;
     void flush_pending(Connection* conn) noexcept;
     void close_conn(Connection* conn) noexcept;
+    // Return the split-request buffer to the worker pool + release
+    // incremental parser state (both no-ops when absent).
+    void release_partial_rx(Connection* conn) noexcept;
+    void reset_http_inc(Connection* conn) noexcept;
+    void unlink_conn(Connection* conn) noexcept;
+    // Graceful drain at worker exit: flush/close every active connection.
+    void drain_worker_conns(Worker* w) noexcept;
 
     ServerConfig                         cfg_;
     Router                               router_;

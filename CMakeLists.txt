@@ -5,17 +5,26 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Linux-only framework (epoll/io_uring). Default to Release so a bare
+# `cmake -S . -B build` never accidentally produces an unoptimized binary.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 option(CHTTP_ENABLE_TLS "Enable OpenSSL TLS 1.3 + ALPN support" ON)
 option(CHTTP_BUILD_TESTS "Build unit and integration tests" ON)
 option(CHTTP_BUILD_BENCHMARKS "Build microbenchmarks" ON)
 option(CHTTP_NATIVE_ARCH "Optimize for host CPU (x86-64-v3 baseline + native tuning)" ON)
 option(CHTTP_ENABLE_LTO "Enable Link-Time Optimization in Release builds" ON)
 option(CHTTP_MINIMAL_RAM "Minimize static binary size & idle RSS (-fno-exceptions, no unwind tables, strip)" OFF)
+option(CHTTP_ENABLE_PGO "Build with -fprofile-use (set CHTTP_PGO_DIR to the .gcda dir from an instrumented run)" OFF)
+set(CHTTP_PGO_DIR "" CACHE PATH "Directory containing .gcda profile data for -fprofile-use")
 
 # Architecture flags: on x86-64 use the portable x86-64-v3 baseline (AVX2/BMI2,
 # covers every explicit SIMD path in this codebase) with native tuning.
 # -march=native additionally spams GCC ≥15 with '-mavx10.1 is aliased to 512
 # bit' warnings on AVX10 hosts and bakes in a non-portable ISA.
+# On ARM64 (Oracle Ampere A1 etc.) build for the host: -march=native.
 set(CHTTP_ARCH_FLAGS "")
 if(CHTTP_NATIVE_ARCH AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
@@ -47,7 +56,7 @@ target_include_directories(chttp_simdjson PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/simdjson"
 )
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp_simdjson PRIVATE -O3 $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
+    target_compile_options(chttp_simdjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS_RELEASE} $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
 # ============================================================================
@@ -68,6 +77,7 @@ endif()
 # ============================================================================
 add_library(chttp STATIC
     src/core/socket.cpp
+    src/core/udp_socket.cpp
     src/core/event_loop.cpp
     src/tls/tls_context.cpp
     src/http/http1_parser.cpp
@@ -95,6 +105,12 @@ if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
+# Let the linker garbage-collect unreferenced sections (the -ffunction-sections
+# compile flags are useless without this): shrinks binary + touched text pages.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,--gc-sections>)
+endif()
+
 target_link_libraries(chttp PUBLIC chttp_simdjson chttp_yyjson)
 
 # GCC 14/15 false-positive -Wstringop-overflow in Http1Builder::write_raw's
@@ -109,7 +125,7 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(chttp PRIVATE
         -Wall -Wextra -Wpedantic
-        $<$<CONFIG:Release>:-O3 -fno-rtti -ffunction-sections -fdata-sections>
+        $<$<CONFIG:Release>:-O3 -fno-rtti -ffunction-sections -fdata-sections -fstack-protector-strong -D_FORTIFY_SOURCE=3>
     )
     if(CHTTP_MINIMAL_RAM)
         target_compile_options(chttp PRIVATE
@@ -124,31 +140,37 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             )
         endif()
     endif()
+    # PUBLIC (not PRIVATE): hot inline code lives in headers (builder, JSON
+    # writer, SIMD helpers) and is compiled into consumer TUs — they need the
+    # same ISA baseline to reach the AVX2/NEON paths.
     if(CHTTP_NATIVE_ARCH)
-        target_compile_options(chttp PRIVATE ${CHTTP_ARCH_FLAGS_RELEASE})
+        target_compile_options(chttp PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
+    endif()
+    if(CHTTP_ENABLE_PGO)
+        if(NOT CHTTP_PGO_DIR)
+            message(WARNING "CHTTP_ENABLE_PGO=ON but CHTTP_PGO_DIR is empty — run an instrumented build first (-fprofile-generate), collect .gcda, then set it")
+        else()
+            target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:-fprofile-use=${CHTTP_PGO_DIR} -fprofile-correction>)
+        endif()
     endif()
 endif()
 
-if(WIN32)
-    target_link_libraries(chttp PUBLIC ws2_32)
+find_package(Threads REQUIRED)
+target_link_libraries(chttp PUBLIC Threads::Threads)
+# Optional io_uring backend (Linux): batched recv across connections.
+# Missing liburing (or kernel without io_uring) falls back to epoll.
+# Prefer the static archive: consumers may link fully static binaries
+# (the arena bench does), where a shared liburing.so cannot be used.
+set(_chttp_uring_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
+set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")
+find_library(CHTTP_URING_LIBRARY NAMES uring)
+set(CMAKE_FIND_LIBRARY_SUFFIXES ${_chttp_uring_suffixes})
+if(CHTTP_URING_LIBRARY)
+    message(STATUS "Chttp: liburing found (${CHTTP_URING_LIBRARY}) — io_uring backend enabled")
+    target_link_libraries(chttp PUBLIC ${CHTTP_URING_LIBRARY})
+    target_compile_definitions(chttp PUBLIC CHTTP_HAS_LIBURING=1)
 else()
-    find_package(Threads REQUIRED)
-    target_link_libraries(chttp PUBLIC Threads::Threads)
-    # Optional io_uring backend (Linux): batched recv across connections.
-    # Missing liburing (or kernel without io_uring) falls back to epoll.
-    # Prefer the static archive: consumers may link fully static binaries
-    # (the arena bench does), where a shared liburing.so cannot be used.
-    set(_chttp_uring_suffixes ${CMAKE_FIND_LIBRARY_SUFFIXES})
-    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")
-    find_library(CHTTP_URING_LIBRARY NAMES uring)
-    set(CMAKE_FIND_LIBRARY_SUFFIXES ${_chttp_uring_suffixes})
-    if(CHTTP_URING_LIBRARY)
-        message(STATUS "Chttp: liburing found (${CHTTP_URING_LIBRARY}) — io_uring backend enabled")
-        target_link_libraries(chttp PUBLIC ${CHTTP_URING_LIBRARY})
-        target_compile_definitions(chttp PUBLIC CHTTP_HAS_LIBURING=1)
-    else()
-        message(STATUS "Chttp: liburing not found — epoll backend only")
-    endif()
+    message(STATUS "Chttp: liburing not found — epoll backend only")
 endif()
 
 if(CHTTP_ENABLE_TLS)

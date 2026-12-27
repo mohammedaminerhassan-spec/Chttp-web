@@ -2,10 +2,12 @@
 
 #include "chttp/core/config.hpp"
 #include "chttp/core/socket.hpp"
+#include "chttp/tls/tls_context.hpp"
 #include "chttp/ws/websocket.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -25,8 +27,9 @@ public:
     WsClient(const WsClient&) = delete;
     WsClient& operator=(const WsClient&) = delete;
 
-    // Connect to ws://host:port/path
-    bool connect(std::string_view host, std::uint16_t port, std::string_view path = "/") noexcept;
+    // Connect to ws://host:port/path (use_tls=true for wss://, port 443)
+    bool connect(std::string_view host, std::uint16_t port, std::string_view path = "/",
+                 bool use_tls = false) noexcept;
 
     [[nodiscard]] bool is_open() const noexcept { return open_; }
 
@@ -42,9 +45,15 @@ public:
 private:
     bool send_raw_frame(Opcode op, const void* data, std::size_t len) noexcept;
     bool send_all(const std::uint8_t* data, std::size_t len) noexcept;
+    bool flush_tls_out() noexcept;
+    IoResult ws_recv(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept;
 
     std::uint32_t             timeout_ms_;
     TcpSocket                 sock_;
+    TlsContext                tls_ctx_;
+    bool                      tls_ready_ = false;
+    std::unique_ptr<TlsSession> tls_;
+    bool                      use_tls_ = false;
     bool                      open_ = false;
     std::vector<std::uint8_t> recv_buf_;
     std::size_t               recv_off_ = 0;

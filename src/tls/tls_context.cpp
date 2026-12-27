@@ -204,6 +204,7 @@ TlsStatus TlsSession::do_handshake() noexcept {
         return TlsStatus::Ok;
     }
     const int err = SSL_get_error(ssl, r);
+    ERR_clear_error(); // keep the per-thread OpenSSL queue from growing on failures
     if (err == SSL_ERROR_WANT_READ) return TlsStatus::WantRead;
     if (err == SSL_ERROR_WANT_WRITE) return TlsStatus::WantWrite;
     return TlsStatus::Error;
@@ -219,6 +220,7 @@ TlsStatus TlsSession::read(std::uint8_t* dst, std::size_t cap, std::size_t& out_
         return TlsStatus::Ok;
     }
     const int err = SSL_get_error(ssl, n);
+    ERR_clear_error();
     if (err == SSL_ERROR_WANT_READ) return TlsStatus::WantRead;
     if (err == SSL_ERROR_WANT_WRITE) return TlsStatus::WantWrite;
     if (err == SSL_ERROR_ZERO_RETURN) return TlsStatus::Closed;
@@ -235,6 +237,7 @@ TlsStatus TlsSession::write(const std::uint8_t* src, std::size_t len, std::size_
         return TlsStatus::Ok;
     }
     const int err = SSL_get_error(ssl, n);
+    ERR_clear_error();
     if (err == SSL_ERROR_WANT_READ) return TlsStatus::WantRead;
     if (err == SSL_ERROR_WANT_WRITE) return TlsStatus::WantWrite;
     if (err == SSL_ERROR_ZERO_RETURN) return TlsStatus::Closed;

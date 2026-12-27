@@ -10,10 +10,6 @@
 #include <new>
 #include <string_view>
 
-#if defined(CHTTP_PLATFORM_WINDOWS)
-  #include <malloc.h>
-#endif
-
 namespace chttp {
 
 // ============================================================================
@@ -42,20 +38,12 @@ namespace chttp {
 [[nodiscard]] CHTTP_FORCE_INLINE void* aligned_alloc_bytes(std::size_t size, std::size_t alignment = kCacheLineSize) noexcept {
     if (size == 0) return nullptr;
     const std::size_t aligned_size = align_up(size, alignment);
-#if defined(CHTTP_PLATFORM_WINDOWS)
-    return _aligned_malloc(aligned_size, alignment);
-#else
     return std::aligned_alloc(alignment, aligned_size);
-#endif
 }
 
 CHTTP_FORCE_INLINE void aligned_free_bytes(void* ptr) noexcept {
     if (!ptr) return;
-#if defined(CHTTP_PLATFORM_WINDOWS)
-    _aligned_free(ptr);
-#else
     std::free(ptr);
-#endif
 }
 
 // ============================================================================

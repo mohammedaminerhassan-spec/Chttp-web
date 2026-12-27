@@ -6,13 +6,14 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
 namespace chttp {
@@ -273,29 +274,109 @@ private:
         std::vector<TrieNode> children;
     };
 
-    struct StringViewHash {
-        using is_transparent = void;
-        [[nodiscard]] CHTTP_FORCE_INLINE std::size_t operator()(std::string_view sv) const noexcept {
-            return static_cast<std::size_t>(fnv1a_64(sv));
-        }
-        [[nodiscard]] CHTTP_FORCE_INLINE std::size_t operator()(const std::string& s) const noexcept {
-            return static_cast<std::size_t>(fnv1a_64(s));
-        }
-    };
+    // Flat open-addressing hash table for static routes: one contiguous
+    // slot array (single cache region), linear probing, word-at-a-time
+    // hash. Entries live in stable heap nodes so returned pointers stay
+    // valid across table growth (same guarantee unordered_map gave).
+    struct FlatRouteTable {
+        struct Slot {
+            std::uint64_t hash = 0;
+            std::string key;
+            std::unique_ptr<RouteEntry> entry;
+            bool occupied = false;
+        };
+        std::vector<Slot> slots;
+        std::size_t count = 0;
+        std::size_t mask = 0;
 
-    struct StringViewEq {
-        using is_transparent = void;
-        [[nodiscard]] CHTTP_FORCE_INLINE bool operator()(std::string_view a, std::string_view b) const noexcept {
-            return a == b;
+        static std::uint64_t hash_of(std::string_view sv) noexcept {
+            const std::uint8_t* p = reinterpret_cast<const std::uint8_t*>(sv.data());
+            const std::size_t n = sv.size();
+            auto rd64 = [](const std::uint8_t* q) noexcept {
+                std::uint64_t v = 0;
+                std::memcpy(&v, q, 8);
+                return v;
+            };
+            std::uint64_t h = 0x9e3779b97f4a7c15ULL * (static_cast<std::uint64_t>(n) + 0x9e3779b97f4a7c15ULL);
+            if (n >= 16) {
+                h ^= rd64(p) * 0xbf58476d1ce4e5b9ULL;
+                h ^= rd64(p + n - 8) * 0x94d049bb133111ebULL;
+                std::size_t i = 8;
+                while (i + 16 <= n - 8) {
+                    h ^= rd64(p + i) * 0xbf58476d1ce4e5b9ULL;
+                    h = (h << 27) | (h >> 37);
+                    h ^= rd64(p + i + 8) * 0x94d049bb133111ebULL;
+                    i += 16;
+                }
+            } else if (n >= 8) {
+                h ^= rd64(p) * 0xbf58476d1ce4e5b9ULL;
+                h ^= rd64(p + n - 8) * 0x94d049bb133111ebULL;
+            } else if (n > 0) {
+                std::uint64_t v = 0;
+                std::memcpy(&v, p, n);
+                h ^= v * 0xbf58476d1ce4e5b9ULL;
+            }
+            h ^= h >> 29;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 32;
+            return h;
         }
+
+        void grow() {
+            std::vector<Slot> next(slots.empty() ? 16 : slots.size() * 2);
+            const std::size_t nmask = next.size() - 1;
+            for (auto& s : slots) {
+                if (!s.occupied) continue;
+                std::size_t idx = static_cast<std::size_t>(s.hash) & nmask;
+                while (next[idx].occupied) idx = (idx + 1) & nmask;
+                next[idx].hash = s.hash;
+                next[idx].key = std::move(s.key);
+                next[idx].entry = std::move(s.entry);
+                next[idx].occupied = true;
+            }
+            slots = std::move(next);
+            mask = nmask;
+        }
+
+        void insert(std::string key, RouteEntry entry) {
+            if (slots.empty() || (count + 1) * 10 >= slots.size() * 7) grow();
+            const std::uint64_t h = hash_of(key);
+            std::size_t idx = static_cast<std::size_t>(h) & mask;
+            while (slots[idx].occupied) {
+                if (slots[idx].hash == h && slots[idx].key == key) {
+                    *slots[idx].entry = std::move(entry);
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+            slots[idx].hash = h;
+            slots[idx].key = std::move(key);
+            slots[idx].entry = std::make_unique<RouteEntry>(std::move(entry));
+            slots[idx].occupied = true;
+            ++count;
+        }
+
+        [[nodiscard]] const RouteEntry* find(std::string_view path) const noexcept {
+            if (slots.empty()) return nullptr;
+            const std::uint64_t h = hash_of(path);
+            std::size_t idx = static_cast<std::size_t>(h) & mask;
+            for (;;) {
+                const Slot& s = slots[idx];
+                if (!s.occupied) return nullptr;
+                if (s.hash == h && std::string_view(s.key) == path) return s.entry.get();
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        [[nodiscard]] bool empty() const noexcept { return count == 0; }
     };
 
     struct MethodTable {
-        std::unordered_map<std::string, RouteEntry, StringViewHash, StringViewEq> static_routes;
+        FlatRouteTable static_routes;
         TrieNode root;
     };
 
-    std::uint64_t              id_ = 0;
+    [[maybe_unused]] std::uint64_t id_ = 0;
     MethodTable                tables_[kMethodCount];
     std::vector<Middleware>    middlewares_;
 

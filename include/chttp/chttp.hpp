@@ -18,6 +18,7 @@
 #include "chttp/core/date_cache.hpp"
 #include "chttp/core/timer_wheel.hpp"
 #include "chttp/core/socket.hpp"
+#include "chttp/core/udp_socket.hpp"
 #include "chttp/core/event_loop.hpp"
 
 // TLS Layer (OpenSSL TLS 1.3 + Memory BIO + ALPN h2/http/1.1)

@@ -143,6 +143,7 @@ public:
     template <typename T>
     [[nodiscard]] CHTTP_FORCE_INLINE T* alloc_array(std::size_t count) noexcept {
         static_assert(std::is_trivially_destructible_v<T>, "Arena arrays require trivially destructible types");
+        if (count > static_cast<std::size_t>(-1) / (sizeof(T) == 0 ? 1 : sizeof(T))) return nullptr;
         return static_cast<T*>(alloc(sizeof(T) * count, alignof(T)));
     }
 

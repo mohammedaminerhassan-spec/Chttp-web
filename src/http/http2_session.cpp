@@ -11,12 +11,70 @@ Session::Session(Role role, Settings local) noexcept
     , hpack_enc_(local.header_table_size)
     , hpack_dec_(local.header_table_size) {
     hpack_dec_.set_max_header_list_size(local.max_header_list_size);
+    conn_recv_window_ = static_cast<std::int32_t>(local.initial_window_size);
     if (role_ == Role::Server) {
         next_stream_id_ = 2;
     } else {
         next_stream_id_ = 1;
         preface_received_ = true;
     }
+}
+
+Session::~Session() {
+    for (auto& kv : streams_) delete kv.second;
+    for (auto* sb : stream_pool_) delete sb;
+}
+
+Session::StreamBuffer* Session::acquire_stream() noexcept {
+    StreamBuffer* sb = nullptr;
+    if (!stream_pool_.empty()) {
+        sb = stream_pool_.back();
+        stream_pool_.pop_back();
+    } else {
+        sb = new (std::nothrow) StreamBuffer();
+        if (!sb) return nullptr;
+    }
+    sb->meta = Stream{};
+    sb->req.reset();
+    sb->scratch.clear();
+    sb->body.clear();
+    sb->hpack_frag.clear();
+    sb->hdr_store.clear();
+    sb->pending_body.clear();
+    sb->pending_off = 0;
+    sb->has_pending = false;
+    sb->headers_done = false;
+    sb->req_started = false;
+    return sb;
+}
+
+void Session::release_stream(StreamBuffer* sb) noexcept {
+    if (!sb) return;
+    sb->req.reset();
+    sb->scratch.clear();
+    sb->body.clear();
+    sb->hpack_frag.clear();
+    sb->hdr_store.clear();
+    sb->pending_body.clear();
+    sb->pending_off = 0;
+    sb->has_pending = false;
+    sb->headers_done = false;
+    sb->req_started = false;
+    // Retain a small pool (capacities stay warm); free beyond that so a
+    // burst of huge streams cannot pin memory for the session's lifetime.
+    if (stream_pool_.size() < 16) {
+        stream_pool_.push_back(sb);
+    } else {
+        delete sb;
+    }
+}
+
+void Session::erase_stream(std::uint32_t stream_id) noexcept {
+    auto it = streams_.find(stream_id);
+    if (it == streams_.end()) return;
+    StreamBuffer* sb = it->second;
+    streams_.erase(it);
+    release_stream(sb);
 }
 
 void Session::append_out(const std::uint8_t* data, std::size_t len) noexcept {
@@ -110,19 +168,39 @@ void Session::handle_frame(const FrameHeader& hdr, const std::uint8_t* payload) 
         case FrameType::WindowUpdate: handle_window_update(hdr, payload); break;
         case FrameType::RstStream:    handle_rst_stream(hdr, payload); break;
         case FrameType::GoAway:       closed_ = true; break;
-        case FrameType::Continuation:
+        case FrameType::Continuation: {
             if (expect_continuation_sid_ == 0) {
                 send_goaway(ErrorCode::ProtocolError);
                 closed_ = true;
                 return;
             }
-            if (hdr.flags & kFlagEndHeaders) expect_continuation_sid_ = 0;
+            auto it = streams_.find(hdr.stream_id);
+            if (it == streams_.end()) {
+                send_goaway(ErrorCode::ProtocolError);
+                closed_ = true;
+                return;
+            }
+            StreamBuffer* sb = it->second;
+            sb->hpack_frag.append(reinterpret_cast<const char*>(payload), hdr.length);
+            if (hdr.flags & kFlagEndHeaders) {
+                expect_continuation_sid_ = 0;
+                sb->headers_done = true;
+                // END_STREAM was recorded on the initial HEADERS frame
+                // (CONTINUATION frames don't carry it).
+                finish_headers(hdr.stream_id, sb, sb->meta.end_headers);
+            }
             break;
+        }
         default: break; // ignore unknown extension frames per RFC 9113
     }
 }
 
 void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payload) noexcept {
+    if (hdr.stream_id != 0) {
+        send_goaway(ErrorCode::ProtocolError);
+        closed_ = true;
+        return;
+    }
     if (hdr.flags & kFlagAck) return;
     if (hdr.length % 6 != 0) {
         send_goaway(ErrorCode::FrameSizeError);
@@ -150,15 +228,15 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
                                            static_cast<std::int64_t>(peer_settings_.initial_window_size);
                 peer_settings_.initial_window_size = val;
                 // RFC 9113 §6.9.2: adjust send_window of all existing streams.
-                for (auto& [sid, sb] : streams_) {
-                    (void)sid;
-                    const std::int64_t next = static_cast<std::int64_t>(sb.meta.send_window) + delta;
+                for (auto& kv : streams_) {
+                    StreamBuffer* sb = kv.second;
+                    const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + delta;
                     if (next > 0x7FFFFFFFLL) {
                         send_goaway(ErrorCode::FlowControlError);
                         closed_ = true;
                         return;
                     }
-                    sb.meta.send_window = static_cast<std::int32_t>(next);
+                    sb->meta.send_window = static_cast<std::int32_t>(next);
                 }
                 break;
             }
@@ -195,7 +273,13 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
         const std::size_t pad = block[0];
         block += 1;
         block_len -= 1;
-        if (pad > block_len) return;
+        if (pad > block_len) {
+            std::uint8_t rst[13];
+            if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::ProtocolError) == 13) {
+                append_out(rst, 13);
+            }
+            return;
+        }
         block_len -= pad;
     }
     // Strip optional priority (5 bytes)
@@ -205,65 +289,155 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
         block_len -= 5;
     }
 
-    auto [it, inserted] = streams_.try_emplace(hdr.stream_id);
-    if (inserted && streams_.size() > local_settings_.max_concurrent_streams) {
-        streams_.erase(it);
-        std::uint8_t rst[13];
-        if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::RefusedStream) == 13) {
-            append_out(rst, 13);
+    auto it = streams_.find(hdr.stream_id);
+    StreamBuffer* sb = nullptr;
+    bool inserted = false;
+    if (it == streams_.end()) {
+        if (streams_.size() >= local_settings_.max_concurrent_streams) {
+            std::uint8_t rst[13];
+            if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::RefusedStream) == 13) {
+                append_out(rst, 13);
+            }
+            return;
         }
-        return;
+        sb = acquire_stream();
+        if (!sb) {
+            send_goaway(ErrorCode::InternalError);
+            closed_ = true;
+            return;
+        }
+        streams_.emplace(hdr.stream_id, sb);
+        inserted = true;
+    } else {
+        sb = it->second;
     }
 
-    auto& sb = it->second;
-    sb.meta.id = hdr.stream_id;
-    sb.meta.state = StreamState::Open;
-    if (inserted) sb.meta.send_window = static_cast<std::int32_t>(peer_settings_.initial_window_size);
+    sb->meta.id = hdr.stream_id;
+    sb->meta.state = StreamState::Open;
+    if (inserted) sb->meta.send_window = static_cast<std::int32_t>(peer_settings_.initial_window_size);
     if (hdr.stream_id > last_stream_id_) last_stream_id_ = hdr.stream_id;
 
+    sb->hpack_frag.clear();
+    sb->hpack_frag.append(reinterpret_cast<const char*>(block), block_len);
+    sb->headers_done = (hdr.flags & kFlagEndHeaders) != 0;
+    if (!sb->headers_done) {
+        sb->meta.end_headers = (hdr.flags & kFlagEndStream) != 0; // stash until CONTINUATION completes
+        expect_continuation_sid_ = hdr.stream_id;
+        return; // wait for CONTINUATION fragments
+    }
+    finish_headers(hdr.stream_id, sb, (hdr.flags & kFlagEndStream) != 0);
+}
+
+void Session::finish_headers(std::uint32_t stream_id, StreamBuffer* sb, bool end_stream) noexcept {
+    const bool first_headers = !sb->req_started;
+
+    // Trailers (2nd HEADERS block): the first block's header views point
+    // into sb->scratch, which decode() is about to clear/overwrite. Move
+    // them into hdr_store first (offsets collected, views remapped after
+    // all appends so reallocations can't dangle them).
+    std::size_t pre_count = 0;
+    if (!first_headers) {
+        struct Off { std::size_t no, nl, vo, vl; };
+        Off offs[kMaxHeaders];
+        sb->hdr_store.clear();
+        for (const auto& h : sb->req.headers) {
+            if (pre_count >= kMaxHeaders) break;
+            offs[pre_count] = {sb->hdr_store.size(), h.name.size(),
+                               sb->hdr_store.size() + h.name.size(), h.value.size()};
+            sb->hdr_store.append(h.name);
+            sb->hdr_store.append(h.value);
+            ++pre_count;
+        }
+        for (std::size_t i = 0; i < pre_count; ++i) {
+            sb->req.headers[i].name = {sb->hdr_store.data() + offs[i].no, offs[i].nl};
+            sb->req.headers[i].value = {sb->hdr_store.data() + offs[i].vo, offs[i].vl};
+        }
+    }
+
     HeaderList decoded;
-    if (!hpack_dec_.decode(block, block_len, decoded, sb.scratch)) {
+    if (!hpack_dec_.decode(reinterpret_cast<const std::uint8_t*>(sb->hpack_frag.data()),
+                           sb->hpack_frag.size(), decoded, sb->scratch)) {
         send_goaway(ErrorCode::CompressionError);
         closed_ = true;
         return;
     }
+    sb->hpack_frag.clear();
 
-    sb.req.reset();
+    if (first_headers) {
+        sb->req.reset();
+        sb->req_started = true;
+    }
+
+    std::size_t t_noff[kMaxHeaders]{};
+    std::size_t t_voff[kMaxHeaders]{};
+    std::size_t t_nlen[kMaxHeaders]{};
+    std::size_t t_vlen[kMaxHeaders]{};
+    std::size_t t_count = 0;
+
     for (const auto& h : decoded) {
         if (h.name == ":method") {
-            sb.req.method = parse_method(h.value);
+            if (first_headers) sb->req.method = parse_method(h.value);
         } else if (h.name == ":path") {
-            sb.req.target = h.value;
-            const std::size_t q = h.value.find('?');
-            if (q != std::string_view::npos) {
-                sb.req.path = h.value.substr(0, q);
-                sb.req.query = h.value.substr(q + 1);
-            } else {
-                sb.req.path = h.value;
+            if (first_headers) {
+                sb->req.target = h.value;
+                const std::size_t q = h.value.find('?');
+                if (q != std::string_view::npos) {
+                    sb->req.path = h.value.substr(0, q);
+                    sb->req.query = h.value.substr(q + 1);
+                } else {
+                    sb->req.path = h.value;
+                }
             }
         } else {
-            if (!sb.req.headers.push_back(h)) {
+            if (!sb->req.headers.push_back(h)) {
                 send_goaway(ErrorCode::EnhanceYourCalm);
                 closed_ = true;
                 return;
             }
+            if (!first_headers) {
+                // Copy trailer strings into hdr_store; remap after the loop.
+                t_noff[t_count] = sb->hdr_store.size();
+                t_nlen[t_count] = h.name.size();
+                sb->hdr_store.append(h.name);
+                t_voff[t_count] = sb->hdr_store.size();
+                t_vlen[t_count] = h.value.size();
+                sb->hdr_store.append(h.value);
+                ++t_count;
+            }
+        }
+    }
+    if (!first_headers) {
+        for (std::size_t i = 0; i < t_count; ++i) {
+            sb->req.headers[pre_count + i].name = {sb->hdr_store.data() + t_noff[i], t_nlen[i]};
+            sb->req.headers[pre_count + i].value = {sb->hdr_store.data() + t_voff[i], t_vlen[i]};
         }
     }
 
-    sb.headers_done = (hdr.flags & kFlagEndHeaders) != 0;
-    if (!sb.headers_done) {
-        expect_continuation_sid_ = hdr.stream_id;
-        return; // wait for CONTINUATION with END_HEADERS
-    }
-    if (hdr.flags & kFlagEndStream) {
-        sb.meta.state = StreamState::HalfClosedRemote;
+    if (end_stream) {
+        sb->meta.state = StreamState::HalfClosedRemote;
         if (role_ == Role::Server && on_request_) {
-            Response resp;
-            sb.req.body = sb.body;
-            on_request_(hdr.stream_id, sb.req, resp);
-            send_response(hdr.stream_id, resp.status_code, resp.content_type, resp.body());
+            dispatch_request(stream_id, sb);
+            return; // dispatch erases unless pending
         }
-        streams_.erase(hdr.stream_id);
+        erase_stream(stream_id);
+    }
+}
+
+void Session::dispatch_request(std::uint32_t stream_id, StreamBuffer* sb) noexcept {
+    Response resp;
+    sb->req.body = sb->body;
+    on_request_(stream_id, sb->req, resp);
+    const bool head_only = sb->req.method == HttpMethod::HEAD;
+    const std::string_view full = resp.body();
+    (void)send_response(stream_id, resp.status_code, resp.content_type,
+                        head_only ? std::string_view{} : full,
+                        resp.extra_headers.data(), resp.extra_headers.size(),
+                        head_only ? std::optional<std::size_t>(full.size()) : std::nullopt,
+                        head_only);
+    auto it = streams_.find(stream_id);
+    if (it != streams_.end() && !it->second->has_pending) {
+        release_stream(it->second);
+        streams_.erase(it);
     }
 }
 
@@ -271,7 +445,7 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
     auto it = streams_.find(hdr.stream_id);
     if (it == streams_.end()) return;
 
-    auto& sb = it->second;
+    StreamBuffer* sb = it->second;
     const std::uint8_t* data = payload;
     std::size_t dlen = hdr.length;
     if (hdr.flags & kFlagPadded) {
@@ -279,45 +453,77 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
         const std::size_t pad = data[0];
         data += 1;
         dlen -= 1;
-        if (pad > dlen) return;
+        if (pad > dlen) {
+            std::uint8_t rst[13];
+            if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::ProtocolError) == 13) {
+                append_out(rst, 13);
+            }
+            erase_stream(hdr.stream_id);
+            return;
+        }
         dlen -= pad;
     }
 
-    if (sb.body.size() > max_body_size_ || dlen > max_body_size_ - sb.body.size()) {
+    // Receive flow control: the full frame (incl. padding) consumes window.
+    if (static_cast<std::int64_t>(hdr.length) > conn_recv_window_) {
+        send_goaway(ErrorCode::FlowControlError);
+        closed_ = true;
+        return;
+    }
+    if (static_cast<std::int64_t>(hdr.length) > sb->meta.recv_window) {
+        std::uint8_t rst[13];
+        if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::FlowControlError) == 13) {
+            append_out(rst, 13);
+        }
+        erase_stream(hdr.stream_id);
+        return;
+    }
+    conn_recv_window_ -= static_cast<std::int32_t>(hdr.length);
+    sb->meta.recv_window -= static_cast<std::int32_t>(hdr.length);
+
+    if (sb->body.size() > max_body_size_ || dlen > max_body_size_ - sb->body.size()) {
         std::uint8_t rst[13];
         if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::Cancel) == 13) {
             append_out(rst, 13);
         }
-        streams_.erase(it);
+        erase_stream(hdr.stream_id);
         return;
     }
-    sb.body.append(reinterpret_cast<const char*>(data), dlen);
+    sb->body.append(reinterpret_cast<const char*>(data), dlen);
 
-    // Send connection + stream WINDOW_UPDATE to maintain throughput
-    if (dlen > 0) {
-        std::uint8_t wu[13];
-        if (write_window_update(wu, sizeof(wu), 0, static_cast<std::uint32_t>(dlen)) == 13) {
-            append_out(wu, 13);
+    // Coalesced WINDOW_UPDATE: refill only once the window drops below half.
+    const std::int64_t init_win = static_cast<std::int64_t>(local_settings_.initial_window_size);
+    auto refill = [this](std::int32_t& win, std::uint32_t sid) noexcept {
+        if (win >= 0 && static_cast<std::int64_t>(win) < init_win / 2) {
+            const std::int64_t inc = init_win - static_cast<std::int64_t>(win);
+            if (inc > 0) {
+                std::uint8_t wu[13];
+                if (write_window_update(wu, sizeof(wu), sid, static_cast<std::uint32_t>(inc)) == 13) {
+                    append_out(wu, 13);
+                }
+                win = static_cast<std::int32_t>(init_win);
+            }
         }
-        if (write_window_update(wu, sizeof(wu), hdr.stream_id, static_cast<std::uint32_t>(dlen)) == 13) {
-            append_out(wu, 13);
-        }
-    }
+    };
+    refill(conn_recv_window_, 0);
+    refill(sb->meta.recv_window, hdr.stream_id);
 
     if (hdr.flags & kFlagEndStream) {
-        sb.meta.state = StreamState::HalfClosedRemote;
+        sb->meta.state = StreamState::HalfClosedRemote;
         if (role_ == Role::Server && on_request_) {
-            Response resp;
-            sb.req.body = sb.body;
-            on_request_(hdr.stream_id, sb.req, resp);
-            send_response(hdr.stream_id, resp.status_code, resp.content_type, resp.body());
+            dispatch_request(hdr.stream_id, sb);
+            return;
         }
-        streams_.erase(it);
+        erase_stream(hdr.stream_id);
     }
 }
 
 void Session::handle_ping(const FrameHeader& hdr, const std::uint8_t* payload) noexcept {
-    if (hdr.length != 8) return;
+    if (hdr.stream_id != 0 || hdr.length != 8) {
+        send_goaway(ErrorCode::ProtocolError);
+        closed_ = true;
+        return;
+    }
     if (hdr.flags & kFlagAck) return;
     std::uint8_t pong[17];
     if (write_ping_frame(pong, sizeof(pong), payload, true) == 17) {
@@ -349,77 +555,155 @@ void Session::handle_window_update(const FrameHeader& hdr, const std::uint8_t* p
             return;
         }
         conn_send_window_ = static_cast<std::int32_t>(next);
+        // Connection window may unblock queued streams: flush what fits.
+        for (auto itr = streams_.begin(); itr != streams_.end();) {
+            auto cur = itr++;
+            StreamBuffer* sb = cur->second;
+            if (sb->has_pending && flush_pending_stream(cur->first, sb)) {
+                streams_.erase(cur);
+                release_stream(sb);
+            }
+        }
     } else {
-        auto it = streams_.find(hdr.stream_id);
-        if (it != streams_.end()) {
-            const std::int64_t next = static_cast<std::int64_t>(it->second.meta.send_window) + inc;
+        auto itr = streams_.find(hdr.stream_id);
+        if (itr != streams_.end()) {
+            StreamBuffer* sb = itr->second;
+            const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + inc;
             if (next > 0x7FFFFFFFLL) {
                 std::uint8_t rst[13];
                 if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::FlowControlError) == 13) {
                     append_out(rst, 13);
                 }
-                streams_.erase(it);
+                erase_stream(hdr.stream_id);
                 return;
             }
-            it->second.meta.send_window = static_cast<std::int32_t>(next);
+            sb->meta.send_window = static_cast<std::int32_t>(next);
+            if (sb->has_pending && flush_pending_stream(hdr.stream_id, sb)) {
+                erase_stream(hdr.stream_id);
+            }
         }
     }
 }
 
 void Session::handle_rst_stream(const FrameHeader& hdr, const std::uint8_t*) noexcept {
-    streams_.erase(hdr.stream_id);
+    erase_stream(hdr.stream_id);
+}
+
+void Session::append_headers_block(std::uint32_t stream_id, const std::uint8_t* block,
+                                   std::size_t len, bool end_stream) noexcept {
+    const std::size_t max_frame = peer_settings_.max_frame_size > 0
+                                      ? peer_settings_.max_frame_size
+                                      : kH2MaxFrameSize;
+    std::size_t off = 0;
+    bool first = true;
+    do {
+        std::size_t chunk = len - off;
+        if (chunk > max_frame) chunk = max_frame;
+        const bool is_last = (off + chunk >= len);
+        std::uint8_t flags = 0;
+        if (first && is_last) flags |= kFlagEndHeaders;
+        if (is_last && end_stream) flags |= kFlagEndStream;
+        std::uint8_t hdr9[9];
+        write_frame_header(hdr9, {static_cast<std::uint32_t>(chunk),
+                                  first ? FrameType::Headers : FrameType::Continuation,
+                                  flags, stream_id});
+        append_out(hdr9, 9);
+        if (chunk > 0) append_out(block + off, chunk);
+        first = false;
+        off += chunk;
+    } while (off < len);
+}
+
+bool Session::flush_pending_stream(std::uint32_t stream_id, StreamBuffer* sb) noexcept {
+    if (!sb->has_pending) return true;
+    const std::size_t max_frame = peer_settings_.max_frame_size > 0
+                                      ? peer_settings_.max_frame_size
+                                      : kH2MaxFrameSize;
+    while (sb->pending_off < sb->pending_body.size()) {
+        if (conn_send_window_ <= 0 || sb->meta.send_window <= 0) return false;
+        std::size_t avail = sb->pending_body.size() - sb->pending_off;
+        if (avail > max_frame) avail = max_frame;
+        if (avail > static_cast<std::size_t>(conn_send_window_)) avail = static_cast<std::size_t>(conn_send_window_);
+        if (avail > static_cast<std::size_t>(sb->meta.send_window)) avail = static_cast<std::size_t>(sb->meta.send_window);
+        const bool is_last = (sb->pending_off + avail >= sb->pending_body.size());
+        std::uint8_t hdr9[9];
+        write_frame_header(hdr9, {static_cast<std::uint32_t>(avail), FrameType::Data,
+                                  is_last ? kFlagEndStream : kFlagNone, stream_id});
+        append_out(hdr9, 9);
+        append_out(reinterpret_cast<const std::uint8_t*>(sb->pending_body.data() + sb->pending_off), avail);
+        conn_send_window_ -= static_cast<std::int32_t>(avail);
+        sb->meta.send_window -= static_cast<std::int32_t>(avail);
+        sb->pending_off += avail;
+    }
+    sb->has_pending = false;
+    sb->pending_body.clear();
+    sb->pending_off = 0;
+    return true;
 }
 
 bool Session::send_response(std::uint32_t stream_id, int status_code,
-                            std::string_view content_type, std::string_view body) noexcept {
+                            std::string_view content_type, std::string_view body,
+                            const Header* extra, std::size_t extra_count,
+                            std::optional<std::size_t> content_length_override,
+                            bool head_only) noexcept {
     char status_str[12];
     const auto [sp, sec] = std::to_chars(status_str, status_str + sizeof(status_str), status_code);
     (void)sec;
+    const std::size_t clen = content_length_override.value_or(body.size());
     char len_str[24];
-    const auto [lp, lec] = std::to_chars(len_str, len_str + sizeof(len_str), body.size());
+    const auto [lp, lec] = std::to_chars(len_str, len_str + sizeof(len_str), clen);
     (void)lec;
 
+    if (hpack_scratch_.size() < 8192) hpack_scratch_.resize(8192);
     Header hdrs[3] = {
         {":status", {status_str, static_cast<std::size_t>(sp - status_str)}},
         {"content-type", content_type},
         {"content-length", {len_str, static_cast<std::size_t>(lp - len_str)}}
     };
-
-    std::uint8_t hpack_buf[512];
-    const std::size_t hlen = hpack_enc_.encode(hdrs, 3, hpack_buf, sizeof(hpack_buf));
+    std::size_t hlen = hpack_enc_.encode(hdrs, 3, hpack_scratch_.data(), hpack_scratch_.size());
     if (hlen == 0) return false;
+    if (extra != nullptr && extra_count > 0) {
+        const std::size_t en = hpack_enc_.encode(extra, extra_count,
+                                                 hpack_scratch_.data() + hlen,
+                                                 hpack_scratch_.size() - hlen);
+        if (en == 0) return false;
+        hlen += en;
+    }
 
-    std::uint8_t frame_hdr_buf[512 + 9];
-    const bool no_body = body.empty();
-    const std::size_t fn = write_headers_frame(frame_hdr_buf, sizeof(frame_hdr_buf),
-                                               stream_id, hpack_buf, hlen, true, no_body);
-    if (fn == 0) return false;
-    append_out(frame_hdr_buf, fn);
+    const bool no_body = body.empty() || head_only;
+    append_headers_block(stream_id, hpack_scratch_.data(), hlen, no_body);
+    if (no_body) return true;
 
-    if (!no_body) {
-        const std::size_t max_frame = peer_settings_.max_frame_size > 0
-                                          ? peer_settings_.max_frame_size
-                                          : kH2MaxFrameSize;
-        std::size_t off = 0;
-        auto sit = streams_.find(stream_id);
-        std::int32_t stream_win = sit != streams_.end() ? sit->second.meta.send_window : conn_send_window_;
-        while (off < body.size()) {
-            std::size_t avail = body.size() - off;
-            if (avail > max_frame) avail = max_frame;
-            if (conn_send_window_ <= 0 || stream_win <= 0) return false;
-            if (avail > static_cast<std::size_t>(conn_send_window_)) avail = static_cast<std::size_t>(conn_send_window_);
-            if (avail > static_cast<std::size_t>(stream_win)) avail = static_cast<std::size_t>(stream_win);
-            const bool is_last = (off + avail == body.size());
-            std::uint8_t hdr9[9];
-            write_frame_header(hdr9, {static_cast<std::uint32_t>(avail), FrameType::Data,
-                                      is_last ? kFlagEndStream : kFlagNone, stream_id});
-            append_out(hdr9, 9);
-            append_out(reinterpret_cast<const std::uint8_t*>(body.data() + off), avail);
-            conn_send_window_ -= static_cast<std::int32_t>(avail);
-            stream_win -= static_cast<std::int32_t>(avail);
-            if (sit != streams_.end()) sit->second.meta.send_window = stream_win;
-            off += avail;
+    const std::size_t max_frame = peer_settings_.max_frame_size > 0
+                                      ? peer_settings_.max_frame_size
+                                      : kH2MaxFrameSize;
+    auto sit = streams_.find(stream_id);
+    std::int32_t stream_win = sit != streams_.end() ? sit->second->meta.send_window : conn_send_window_;
+    std::size_t off = 0;
+    while (off < body.size()) {
+        std::size_t avail = body.size() - off;
+        if (avail > max_frame) avail = max_frame;
+        if (conn_send_window_ <= 0 || stream_win <= 0) {
+            // Queue the remainder on the stream; WINDOW_UPDATE flushes it.
+            if (sit != streams_.end()) {
+                sit->second->pending_body.assign(body.data() + off, body.size() - off);
+                sit->second->pending_off = 0;
+                sit->second->has_pending = true;
+            }
+            return false;
         }
+        if (avail > static_cast<std::size_t>(conn_send_window_)) avail = static_cast<std::size_t>(conn_send_window_);
+        if (avail > static_cast<std::size_t>(stream_win)) avail = static_cast<std::size_t>(stream_win);
+        const bool is_last = (off + avail == body.size());
+        std::uint8_t hdr9[9];
+        write_frame_header(hdr9, {static_cast<std::uint32_t>(avail), FrameType::Data,
+                                  is_last ? kFlagEndStream : kFlagNone, stream_id});
+        append_out(hdr9, 9);
+        append_out(reinterpret_cast<const std::uint8_t*>(body.data() + off), avail);
+        conn_send_window_ -= static_cast<std::int32_t>(avail);
+        stream_win -= static_cast<std::int32_t>(avail);
+        if (sit != streams_.end()) sit->second->meta.send_window = stream_win;
+        off += avail;
     }
     return true;
 }
@@ -437,17 +721,23 @@ std::uint32_t Session::send_request(HttpMethod method, std::string_view authorit
     hdrs[hcount++] = {":authority", authority};
     hdrs[hcount++] = {":path", path.empty() ? std::string_view("/") : path};
     if (!content_type.empty()) hdrs[hcount++] = {"content-type", content_type};
+    if (!body.empty()) {
+        char lenbuf[24];
+        const auto [lp, lec] = std::to_chars(lenbuf, lenbuf + sizeof(lenbuf), body.size());
+        (void)lec;
+        // Small static helper via thread_local scratch for the length digits.
+        thread_local char len_scratch[24];
+        const std::size_t llen = static_cast<std::size_t>(lp - lenbuf);
+        std::memcpy(len_scratch, lenbuf, llen);
+        hdrs[hcount++] = {"content-length", {len_scratch, llen}};
+    }
 
-    std::uint8_t hpack_buf[1024];
-    const std::size_t hlen = hpack_enc_.encode(hdrs, hcount, hpack_buf, sizeof(hpack_buf));
+    if (hpack_scratch_.size() < 8192) hpack_scratch_.resize(8192);
+    const std::size_t hlen = hpack_enc_.encode(hdrs, hcount, hpack_scratch_.data(), hpack_scratch_.size());
     if (hlen == 0) return 0;
 
-    std::uint8_t frame_buf[1024 + 9];
     const bool no_body = body.empty();
-    const std::size_t fn = write_headers_frame(frame_buf, sizeof(frame_buf),
-                                               sid, hpack_buf, hlen, true, no_body);
-    if (fn == 0) return 0;
-    append_out(frame_buf, fn);
+    append_headers_block(sid, hpack_scratch_.data(), hlen, no_body);
 
     if (!no_body) {
         const std::size_t max_frame = peer_settings_.max_frame_size > 0

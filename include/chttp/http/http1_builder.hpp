@@ -122,7 +122,10 @@ public:
             write_raw("\r\n", 2);
         }
 
-        if (CHTTP_LIKELY(send_date)) write_raw(DateCache::header_line());
+        if (CHTTP_LIKELY(send_date)) {
+            DateCache::refresh(); // never emit a stale Date outside the server loop
+            write_raw(DateCache::header_line());
+        }
         if (!content_type.empty()) {
             write_raw("Content-Type: ", 14);
             write_raw(content_type);

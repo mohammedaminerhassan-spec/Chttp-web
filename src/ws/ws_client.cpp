@@ -34,7 +34,39 @@ std::string make_random_ws_key() noexcept {
 
 } // namespace
 
+bool WsClient::flush_tls_out() noexcept {
+    if (!tls_) return true;
+    thread_local alignas(64) std::uint8_t buf[16384];
+    for (;;) {
+        const std::size_t n = tls_->drain_encrypted(buf, sizeof(buf));
+        if (n == 0) break;
+        std::size_t off = 0;
+        while (off < n) {
+            std::size_t s = 0;
+            if (sock_.send_some(buf + off, n - off, s) != IoResult::Ok) return false;
+            off += s;
+        }
+    }
+    return true;
+}
+
 bool WsClient::send_all(const std::uint8_t* data, std::size_t len) noexcept {
+    if (use_tls_ && tls_) {
+        std::size_t off = 0;
+        while (off < len) {
+            std::size_t nw = 0;
+            const TlsStatus st = tls_->write(data + off, len - off, nw);
+            if (!flush_tls_out()) return false;
+            if (st == TlsStatus::Ok) {
+                off += nw;
+            } else if (st == TlsStatus::WantWrite) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
     std::size_t sent = 0;
     while (sent < len) {
         std::size_t n = 0;
@@ -45,13 +77,74 @@ bool WsClient::send_all(const std::uint8_t* data, std::size_t len) noexcept {
     return true;
 }
 
-bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_view path) noexcept {
+IoResult WsClient::ws_recv(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
+    out_read = 0;
+    if (!(use_tls_ && tls_)) return sock_.recv_some(dst, cap, out_read);
+    thread_local alignas(64) std::uint8_t enc[16384];
+    for (;;) {
+        const TlsStatus st = tls_->read(dst, cap, out_read);
+        if (st == TlsStatus::Ok) return IoResult::Ok;
+        if (st == TlsStatus::Closed) return IoResult::Eof;
+        if (st == TlsStatus::WantRead) {
+            std::size_t nr = 0;
+            const IoResult r = sock_.recv_some(enc, sizeof(enc), nr);
+            if (r != IoResult::Ok) return r;
+            if (tls_->feed_encrypted(enc, nr) != nr) return IoResult::Error;
+            continue;
+        }
+        if (st == TlsStatus::WantWrite) {
+            if (!flush_tls_out()) return IoResult::Error;
+            continue;
+        }
+        return IoResult::Error;
+    }
+}
+
+bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_view path, bool use_tls) noexcept {
     close();
     net_init();
     sock_ = TcpSocket::connect_tcp(host, port, timeout_ms_, false);
     if (!sock_.valid()) return false;
     sock_.set_recv_timeout_ms(timeout_ms_);
     sock_.set_send_timeout_ms(timeout_ms_);
+
+    use_tls_ = use_tls;
+    if (use_tls_) {
+        if (!tls_ready_) {
+            if (!tls_ctx_.init_client(true, false)) {
+                close();
+                return false;
+            }
+            tls_ready_ = true;
+        }
+        tls_ = std::make_unique<TlsSession>(tls_ctx_, host);
+        if (!tls_ || !tls_->valid()) {
+            close();
+            return false;
+        }
+        thread_local alignas(64) std::uint8_t hs_tmp[16384];
+        for (;;) {
+            const TlsStatus st = tls_->do_handshake();
+            if (!flush_tls_out()) {
+                close();
+                return false;
+            }
+            if (st == TlsStatus::Ok) break;
+            if (st == TlsStatus::WantRead) {
+                std::size_t nr = 0;
+                if (sock_.recv_some(hs_tmp, sizeof(hs_tmp), nr) != IoResult::Ok ||
+                    tls_->feed_encrypted(hs_tmp, nr) != nr) {
+                    close();
+                    return false;
+                }
+            } else if (st == TlsStatus::WantWrite) {
+                continue;
+            } else {
+                close();
+                return false;
+            }
+        }
+    }
 
     const std::string client_key = make_random_ws_key();
     const std::string expected_accept = compute_accept_key(client_key);
@@ -85,7 +178,7 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
     std::uint8_t tmp[4096];
     for (;;) {
         std::size_t nread = 0;
-        IoResult r = sock_.recv_some(tmp, sizeof(tmp), nread);
+        IoResult r = ws_recv(tmp, sizeof(tmp), nread);
         if (r != IoResult::Ok) {
             close();
             return false;
@@ -158,7 +251,8 @@ bool WsClient::send_binary(const void* data, std::size_t len) noexcept {
 }
 
 bool WsClient::send_ping(std::string_view payload) noexcept {
-    return send_raw_frame(Opcode::Ping, payload.data(), payload.size() < 125 ? payload.size() : 125);
+    if (payload.size() > 125) return false; // control frames max 125 B (don't truncate silently)
+    return send_raw_frame(Opcode::Ping, payload.data(), payload.size());
 }
 
 bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexcept {
@@ -246,7 +340,7 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
         }
 
         std::size_t nread = 0;
-        IoResult r = sock_.recv_some(tmp, sizeof(tmp), nread);
+        IoResult r = ws_recv(tmp, sizeof(tmp), nread);
         if (r != IoResult::Ok) {
             close();
             return false;
@@ -260,6 +354,12 @@ void WsClient::close() noexcept {
         send_raw_frame(Opcode::Close, nullptr, 0);
         open_ = false;
     }
+    if (tls_) {
+        tls_->shutdown();
+        flush_tls_out();
+        tls_.reset();
+    }
+    use_tls_ = false;
     sock_.close();
     recv_buf_.clear();
     if (recv_buf_.capacity() > 65536) recv_buf_.shrink_to_fit();

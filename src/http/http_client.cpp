@@ -87,7 +87,7 @@ void HttpClient::disconnect() noexcept {
 
 bool HttpClient::flush_tls_out(Conn& c) noexcept {
     if (!c.tls) return true;
-    std::uint8_t buf[16384];
+    thread_local alignas(64) std::uint8_t buf[16384];
     for (;;) {
         const std::size_t n = c.tls->drain_encrypted(buf, sizeof(buf));
         if (n == 0) break;
@@ -126,7 +126,7 @@ bool HttpClient::open_conn(Conn& c, std::string_view host, std::uint16_t port, b
             close_conn(c);
             return false;
         }
-        std::uint8_t tmp[16384];
+        thread_local alignas(64) std::uint8_t tmp[16384];
         for (;;) {
             TlsStatus st = c.tls->do_handshake();
             if (!flush_tls_out(c)) {
@@ -140,7 +140,10 @@ bool HttpClient::open_conn(Conn& c, std::string_view host, std::uint16_t port, b
                     close_conn(c);
                     return false;
                 }
-                c.tls->feed_encrypted(tmp, nr);
+                if (c.tls->feed_encrypted(tmp, nr) != nr) {
+                    close_conn(c);
+                    return false;
+                }
             } else if (st == TlsStatus::WantWrite) {
                 continue;
             } else {
@@ -199,7 +202,7 @@ IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std
         return c.sock.recv_some(dst, cap, out_read);
     }
 
-    std::uint8_t enc_tmp[16384];
+    thread_local alignas(64) std::uint8_t enc_tmp[16384];
     for (;;) {
         TlsStatus st = c.tls->read(dst, cap, out_read);
         if (st == TlsStatus::Ok) return IoResult::Ok;
@@ -208,7 +211,7 @@ IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std
             std::size_t nr = 0;
             IoResult r = c.sock.recv_some(enc_tmp, sizeof(enc_tmp), nr);
             if (r != IoResult::Ok) return r;
-            c.tls->feed_encrypted(enc_tmp, nr);
+            if (c.tls->feed_encrypted(enc_tmp, nr) != nr) return IoResult::Error;
             continue;
         }
         if (st == TlsStatus::WantWrite) {
@@ -294,13 +297,29 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
         host_hdr = host_heap;
     }
 
-    const std::size_t est = body.size() + path.size() + host_hdr.size() + 256 + extra_count * 64;
+    // Exact wire size (mirrors Http1Builder::build_request) — the old
+    // +256+64/extra guess could under-size the builder and fail requests
+    // with long header values.
+    auto digits10 = [](std::size_t v) noexcept {
+        std::size_t d = 1;
+        while (v >= 10) { v /= 10; ++d; }
+        return d;
+    };
+    std::size_t need = method_to_string(method).size() + 1 +
+                       (path.empty() ? 1 : path.size()) + 17 + host_hdr.size() + 2;
+    if (!content_type.empty()) need += 12 + 2 + content_type.size() + 2;
+    if (!body.empty()) need += 16 + digits10(body.size()) + 2;
+    need += keep_alive ? 24 : 19;
+    for (std::size_t i = 0; i < extra_count; ++i) {
+        need += extra[i].name.size() + 2 + extra[i].value.size() + 2;
+    }
+    need += 2 + body.size();
     char stack_buf[4096];
     std::string heap_buf;
     char* req_ptr = stack_buf;
     std::size_t req_cap = sizeof(stack_buf);
-    if (est > sizeof(stack_buf)) {
-        heap_buf.resize(est);
+    if (need > sizeof(stack_buf)) {
+        heap_buf.resize(need);
         req_ptr = heap_buf.data();
         req_cap = heap_buf.size();
     }
@@ -379,10 +398,10 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
                 return att;
             }
             if (!is_chunked && !has_cl) {
-                if (!resp_keep_alive) continue; // read until EOF
-                resp.ok = true;
-                att.reusable = true;
-                return att;
+                // No length framing: body runs until EOF by spec, even on
+                // HTTP/1.1. Returning an empty reusable response here would
+                // desync the pooled connection (body read as next response).
+                continue;
             }
         }
 

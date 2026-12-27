@@ -1,5 +1,6 @@
 #include "chttp/chttp.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 static int g_failures = 0;
 
@@ -157,6 +159,37 @@ static void test_http1_parser_and_builder() {
     CHECK(Http1Parser::decode_chunked(chunked, dec, sizeof(dec), dlen, dcons) == ParseResult::Complete);
     CHECK(std::string_view(dec, dlen) == "Hello World");
     CHECK(dcons == chunked.size());
+
+    // Short request lines fit the AVX2 32B fast path: '?' must still split.
+    {
+        constexpr std::string_view raw = "GET /p?x=1 HTTP/1.1\r\nHost: a\r\n\r\n";
+        HttpRequest qreq;
+        std::size_t qc = 0;
+        CHECK(Http1Parser::parse_request(raw, qreq, qc) == ParseResult::Complete);
+        CHECK(qreq.path == "/p");
+        CHECK(qreq.query == "x=1");
+    }
+
+    // Incremental parser: drip-feed 7-byte chunks over an accumulating buffer.
+    {
+        Http1Parser::IncrementalState st;
+        HttpRequest ireq;
+        std::size_t ic = 0;
+        constexpr std::string_view full = "POST /inc?q=2 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+        ParseResult res = ParseResult::Incomplete;
+        std::string acc;
+        for (std::size_t i = 0; i < full.size() && res == ParseResult::Incomplete;) {
+            const std::size_t n = std::min<std::size_t>(7, full.size() - i);
+            acc.append(full.data() + i, n);
+            i += n;
+            res = Http1Parser::parse_request_incremental(acc, ireq, ic, st);
+        }
+        CHECK(res == ParseResult::Complete);
+        CHECK(ic == full.size());
+        CHECK(ireq.method == HttpMethod::POST && ireq.path == "/inc" && ireq.query == "q=2");
+        CHECK(ireq.body == "hello");
+        CHECK(ireq.get_header("Host") == "h");
+    }
 }
 
 static void test_http2_and_hpack() {
@@ -201,6 +234,149 @@ static void test_http2_and_hpack() {
     CHECK(dec.decode(huff_block, sizeof(huff_block), hdec, hscratch));
     CHECK(hdec.size() == 1);
     CHECK(hdec[0].name == ":authority" && hdec[0].value == "www.example.com");
+}
+
+static void test_h2_continuation_and_flow() {
+    // HEADERS without END_HEADERS + CONTINUATION must reassemble.
+    {
+        h2::Session srv(h2::Session::Role::Server);
+        h2::Session cli(h2::Session::Role::Client);
+        bool received = false;
+        std::string path;
+        srv.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
+            received = true;
+            path = std::string(req.path);
+            res.json("{\"ok\":true}");
+        });
+        cli.start();
+        srv.start();
+        CHECK(srv.feed(cli.out_data(), cli.out_size()));
+        cli.consume_out(cli.out_size());
+
+        h2::HpackCodec enc;
+        Header hdrs[] = {{":method", "GET"}, {":path", "/cont-test"}, {":scheme", "https"}, {":authority", "localhost"}};
+        std::uint8_t block[256];
+        const std::size_t blen = enc.encode(hdrs, 4, block, sizeof(block));
+        CHECK(blen >= 2);
+        std::vector<std::uint8_t> wire;
+        auto append_frame = [&](h2::FrameType type, std::uint8_t flags, const std::uint8_t* payload, std::size_t plen) {
+            std::uint8_t fh[9];
+            h2::write_frame_header(fh, {static_cast<std::uint32_t>(plen), type, flags, 1});
+            wire.insert(wire.end(), fh, fh + 9);
+            wire.insert(wire.end(), payload, payload + plen);
+        };
+        append_frame(h2::FrameType::Headers, 0x1 /*END_STREAM*/, block, blen / 2);
+        append_frame(h2::FrameType::Continuation, h2::kFlagEndHeaders, block + blen / 2, blen - blen / 2);
+        CHECK(srv.feed(wire.data(), wire.size()));
+        CHECK(received && path == "/cont-test");
+    }
+
+    // Response larger than the initial flow window is queued per-stream
+    // and flushed completely on WINDOW_UPDATE.
+    {
+        h2::Session srv(h2::Session::Role::Server);
+        h2::Session cli(h2::Session::Role::Client);
+        bool got_big = false;
+        std::size_t req_body = 0;
+        srv.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
+            got_big = true;
+            req_body = req.body.size();
+            res.text(req.body);
+        });
+        cli.start();
+        srv.start();
+        CHECK(srv.feed(cli.out_data(), cli.out_size()));
+        cli.consume_out(cli.out_size());
+
+        h2::HpackCodec enc;
+        Header hdrs[] = {{":method", "POST"}, {":path", "/big"}, {":scheme", "https"}, {":authority", "x"}};
+        std::uint8_t block[256];
+        const std::size_t blen = enc.encode(hdrs, 4, block, sizeof(block));
+        CHECK(blen > 0);
+        std::uint8_t fhbuf[512];
+        std::size_t fn = h2::write_headers_frame(fhbuf, sizeof(fhbuf), 1, block, blen, true, false);
+        CHECK(fn > 0);
+        CHECK(srv.feed(fhbuf, fn));
+
+        const std::string big(70000, 'a');
+        std::size_t off = 0;
+        while (off < big.size()) {
+            const std::size_t chunk = std::min<std::size_t>(10000, big.size() - off);
+            const bool last = (off + chunk == big.size());
+            std::uint8_t dbuf[10016];
+            const std::size_t dn = h2::write_data_frame(
+                dbuf, sizeof(dbuf), 1,
+                reinterpret_cast<const std::uint8_t*>(big.data() + off), chunk, last);
+            CHECK(dn > 0);
+            CHECK(srv.feed(dbuf, dn));
+            off += chunk;
+            // (No manual WINDOW_UPDATEs: the server's coalesced refill
+            // restores its receive windows, keeping its SEND window at the
+            // 65535 initial value so the 70000-byte response must queue.)
+            (void)last;
+        }
+        CHECK(got_big && req_body == 70000);
+        CHECK(srv.active_streams() == 1); // remainder queued on flow control
+
+        for (int iter = 0; iter < 30 && srv.active_streams() > 0; ++iter) {
+            if (cli.out_size() > 0) {
+                CHECK(srv.feed(cli.out_data(), cli.out_size()));
+                cli.consume_out(cli.out_size());
+            }
+            if (srv.out_size() > 0) {
+                CHECK(cli.feed(srv.out_data(), srv.out_size()));
+                srv.consume_out(srv.out_size());
+            }
+        }
+        CHECK(srv.active_streams() == 0);
+    }
+}
+
+static void test_split_request() {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_conns = 64;
+    HttpServer server(cfg);
+    server.router().get("/target", [](const HttpRequest&, Response& res) { res.text("ok-target"); });
+    CHECK(server.bind());
+    CHECK(server.start_async());
+    const std::uint16_t port = server.bound_port();
+
+    TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+    CHECK(raw.valid());
+    auto send_str = [&](std::string_view s) {
+        std::size_t sent = 0;
+        return raw.send_some(reinterpret_cast<const std::uint8_t*>(s.data()), s.size(), sent) == IoResult::Ok;
+    };
+    auto read_until = [&](const char* needle) {
+        std::string got;
+        std::uint8_t buf[1024];
+        for (int i = 0; i < 50; ++i) {
+            std::size_t nr = 0;
+            if (raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok) break;
+            got.append(reinterpret_cast<const char*>(buf), nr);
+            if (got.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // Headers arrive split across two TCP segments: no response until complete.
+    CHECK(send_str("GET /target HTTP/1.1\r\nHo"));
+    raw.set_recv_timeout_ms(200);
+    {
+        std::uint8_t buf[64];
+        std::size_t nr = 0;
+        CHECK(raw.recv_some(buf, sizeof(buf), nr) != IoResult::Ok);
+    }
+    raw.set_recv_timeout_ms(3000);
+    CHECK(send_str("st: x\r\n\r\n"));
+    CHECK(read_until("ok-target"));
+
+    // Same keep-alive connection: short request line with query string.
+    CHECK(send_str("GET /target?a=1 HTTP/1.1\r\nHost: x\r\n\r\n"));
+    CHECK(read_until("ok-target"));
+    server.stop();
 }
 
 static void test_websocket() {
@@ -298,6 +474,21 @@ static void test_router() {
         Response rl;
         rl.text("literal");
         CHECK(rl.body() == "literal");
+    }
+
+    // Flat table growth: 200 static routes all resolve, misses stay null.
+    {
+        Router rm2;
+        for (int i = 0; i < 200; ++i) {
+            rm2.get("/route-number-" + std::to_string(i),
+                    [](const HttpRequest&, Response& res) { res.text("ok"); });
+        }
+        RouteParamList p2;
+        for (int i = 0; i < 200; i += 37) {
+            const std::string path = "/route-number-" + std::to_string(i);
+            CHECK(rm2.match_entry(HttpMethod::GET, path, p2) != nullptr);
+        }
+        CHECK(rm2.match_entry(HttpMethod::GET, "/route-number-999", p2) == nullptr);
     }
 }
 
@@ -969,6 +1160,8 @@ int main() {
     test_http1_parser_and_builder();
     test_http2_and_hpack();
     test_h2_session();
+    test_h2_continuation_and_flow();
+    test_split_request();
     test_websocket();
     test_ws_live_and_broadcast();
     test_router();

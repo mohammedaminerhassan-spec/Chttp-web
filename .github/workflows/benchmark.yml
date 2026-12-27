@@ -15,6 +15,75 @@ on:
         default: "256"
 
 jobs:
+  build-test:
+    name: Build & Test (${{ matrix.compiler }} x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev liburing-dev
+          if [ "${{ matrix.compiler }}" = "clang" ]; then sudo apt-get install -y clang; fi
+
+      - name: Build & test (${{ matrix.compiler }})
+        run: |
+          if [ "${{ matrix.compiler }}" = "clang" ]; then export CXX=clang++ CC=clang; fi
+          cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_ci --parallel
+          ./build_ci/chttp_tests
+          ./build_ci/chttp_bench
+
+  build-test-arm:
+    name: Build & Test (ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config libssl-dev liburing-dev
+
+      - name: Build & test (ARM64, NEON paths)
+        run: |
+          cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build_ci --parallel
+          ./build_ci/chttp_tests
+          ./build_ci/chttp_bench
+
+  sanitizers:
+    name: ASan + UBSan tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config clang libssl-dev liburing-dev
+
+      - name: Build with sanitizers & run tests
+        run: |
+          export CXX=clang++ CC=clang
+          cmake -S . -B build_asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build_asan --parallel
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 ./build_asan/chttp_tests
+
   arena:
     runs-on: ubuntu-latest
     timeout-minutes: 45

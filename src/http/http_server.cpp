@@ -11,23 +11,13 @@
   #include <immintrin.h>
 #endif
 
-#if defined(CHTTP_PLATFORM_WINDOWS)
-  #ifndef WIN32_LEAN_AND_MEAN
-    #define WIN32_LEAN_AND_MEAN
-  #endif
-  #include <winsock2.h>
-  #include <ws2tcpip.h>
-#else
-  #include <netinet/in.h>
-  #include <poll.h>
-  #include <sys/socket.h>
-  #if defined(CHTTP_PLATFORM_LINUX)
-    #include <pthread.h>
-    #include <sched.h>
-    #if defined(__GLIBC__)
-      #include <malloc.h> // malloc_trim
-    #endif
-  #endif
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/socket.h>
+#if defined(__GLIBC__)
+  #include <malloc.h> // malloc_trim
 #endif
 
 namespace chttp {
@@ -43,16 +33,29 @@ inline constexpr char kDigits2[201] =
     "8081828384858687888990919293949596979899";
 
 void pin_current_thread_to_core(std::size_t worker_id) noexcept {
-#if defined(CHTTP_PLATFORM_LINUX)
-    const unsigned int hw = std::thread::hardware_concurrency();
-    if (hw == 0) return;
+    // Intersect with the process affinity mask (containers/cpusets):
+    // hardware_concurrency() alone can name CPUs we are not allowed on.
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+    int count = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &allowed)) ++count;
+    }
+    if (count == 0) return;
+    const std::size_t want = worker_id % static_cast<std::size_t>(count);
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-    CPU_SET(worker_id % hw, &cpuset);
+    std::size_t seen = 0;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &allowed)) continue;
+        if (seen == want) {
+            CPU_SET(i, &cpuset);
+            break;
+        }
+        ++seen;
+    }
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-#else
-    (void)worker_id;
-#endif
 }
 
 // Inline small copy: word stores for n<=64 avoid a libc memcpy PLT call.
@@ -209,20 +212,17 @@ bool HttpServer::bind() noexcept {
     listen_sock_ = TcpSocket::listen_tcp(cfg_.host, cfg_.port, cfg_.backlog, true);
     if (!listen_sock_.valid()) return false;
 
-    sockaddr_in addr{};
+    sockaddr_storage addr{};
     socklen_t alen = sizeof(addr);
-#if defined(CHTTP_PLATFORM_WINDOWS)
-    if (::getsockname(static_cast<SOCKET>(listen_sock_.native_handle()),
-                      reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
-        bound_port_ = ntohs(addr.sin_port);
-    }
-#else
     if (::getsockname(listen_sock_.native_handle(),
                       reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
-        bound_port_ = ntohs(addr.sin_port);
+        if (addr.ss_family == AF_INET) {
+            bound_port_ = ntohs(reinterpret_cast<sockaddr_in*>(&addr)->sin_port);
+        } else if (addr.ss_family == AF_INET6) {
+            bound_port_ = ntohs(reinterpret_cast<sockaddr_in6*>(&addr)->sin6_port);
+        }
     }
-#endif
-#if defined(CHTTP_PLATFORM_LINUX) && defined(__GLIBC__)
+#if defined(__GLIBC__)
     // Return transient startup heap pages (router registration, worker
     // construction churn) to the OS before serving: lower idle RSS.
     ::malloc_trim(0);
@@ -242,9 +242,9 @@ void HttpServer::spawn_worker(Worker* w, bool own_listen_sock) noexcept {
 #else
         (void)own_listen_sock;
 #endif
-        w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
+        const std::uint64_t lh = w->loop.add(lfd, kEvRead, &HttpServer::on_accept_ev, w);
         serve_worker(w);
-        w->loop.remove(lfd);
+        w->loop.remove_handle(lh);
         w->listen_sock.close();
     });
 }
@@ -261,9 +261,9 @@ bool HttpServer::run() noexcept {
     // Primary worker runs on caller thread
     Worker* main_w = workers_[0].get();
     if (cfg_.pin_threads) pin_current_thread_to_core(main_w->id);
-    main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
+    const std::uint64_t lh = main_w->loop.add(listen_sock_.native_handle(), kEvRead, &HttpServer::on_accept_ev, main_w);
     serve_worker(main_w);
-    main_w->loop.remove(listen_sock_.native_handle());
+    main_w->loop.remove_handle(lh);
 
     for (std::size_t i = 1; i < workers_.size(); ++i) {
         if (workers_[i]->thread.joinable()) workers_[i]->thread.join();
@@ -365,6 +365,16 @@ HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, 
     add_relaxed(w->active_conns, 1);
     conn->sock   = std::move(client);
     conn->worker = w;
+    if (cfg_.sock_recv_buf > 0) conn->sock.set_recv_buf(cfg_.sock_recv_buf);
+    if (cfg_.sock_send_buf > 0) conn->sock.set_send_buf(cfg_.sock_send_buf);
+    conn->sock.set_quickack(true); // avoid delayed-ACK stalls on new conns
+    // Link into the worker active list (O(1) unlink in close_conn,
+    // full iteration for graceful drain at shutdown).
+    conn->list_prev = nullptr;
+    conn->list_next = w->conn_head;
+    if (w->conn_head) w->conn_head->list_prev = conn;
+    w->conn_head = conn;
+    conn->in_conn_list = true;
     if (cfg_.busy_poll_us > 0) {
         static std::atomic<bool> s_busy_poll_denied{false};
         if (!s_busy_poll_denied.load(std::memory_order_relaxed)) {
@@ -376,6 +386,7 @@ HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, 
     if (tls_enabled_) {
         conn->tls = new (std::nothrow) TlsSession(tls_ctx_);
         if (!conn->tls || !conn->tls->valid()) {
+            unlink_conn(conn);
             w->conn_pool.release(conn);
             w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
             return nullptr;
@@ -413,7 +424,9 @@ void HttpServer::handle_accept(Worker* w) noexcept {
             continue;
         }
 
-        if (!w->loop.add(conn->sock.native_handle(), kEvRead, &HttpServer::on_client_ev, conn)) {
+        conn->loop_handle = w->loop.add(conn->sock.native_handle(), kEvRead, &HttpServer::on_client_ev, conn);
+        if (conn->loop_handle == 0) {
+            unlink_conn(conn);
             w->conn_pool.release(conn);
             w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
             continue;
@@ -428,6 +441,7 @@ void HttpServer::serve_worker(Worker* w) noexcept {
     w->now_ms = steady_now_ms();
     w->last_date_ms = w->now_ms;
     DateCache::refresh();
+    w->date_sec_cached = DateCache::current_sec();
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     if (cfg_.use_io_uring && init_uring(w)) {
         uring_loop(w);
@@ -441,11 +455,21 @@ void HttpServer::serve_worker(Worker* w) noexcept {
         const int nev = w->loop.poll_once(50, w->now_ms);
         if (nev <= 0 || (++w->poll_tick & 63u) == 0) {
             w->now_ms = steady_now_ms();
+            // Tick with the FRESH clock (poll_once ticked with the stale
+            // hint, which could lag timers by a full poll cycle when idle).
+            w->loop.timers().tick(w->now_ms);
             if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
                 w->last_date_ms = w->now_ms;
                 DateCache::refresh();
+                w->date_sec_cached = DateCache::current_sec();
             }
         }
+        // Publish plain hot-path counters once per batch for stats() readers.
+        w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+        w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+        w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+        w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+        w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         // A slot may have freed (close in the batch above): drain the accept
         // backlog that EPOLLET will not re-notify for already-queued conns.
         if (w->accept_deferred && w->conn_pool.available() > 0) {
@@ -453,6 +477,57 @@ void HttpServer::serve_worker(Worker* w) noexcept {
             handle_accept(w);
         }
     }
+    // Graceful drain: flush what we can, then FIN+close every live conn
+    // (instead of leaking fds in the pool slab at shutdown).
+    drain_worker_conns(w);
+}
+
+void HttpServer::drain_worker_conns(Worker* w) noexcept {
+    while (w->conn_head != nullptr) {
+        Connection* conn = w->conn_head; // close_conn unlinks it
+        if (conn->tls) {
+            conn->tls->shutdown();
+            drain_tls_tx(conn);
+        } else if (queued_tx_bytes(conn) > 0) {
+            conn->state = ConnState::Closing;
+            flush_pending(conn); // one best-effort send attempt
+        }
+        if (conn->sock.valid()) conn->sock.shutdown(2);
+        close_conn(conn);
+    }
+}
+
+void HttpServer::unlink_conn(Connection* conn) noexcept {
+    if (!conn || !conn->in_conn_list) return;
+    Worker* w = conn->worker;
+    if (conn->list_prev) {
+        conn->list_prev->list_next = conn->list_next;
+    } else if (w) {
+        w->conn_head = conn->list_next;
+    }
+    if (conn->list_next) conn->list_next->list_prev = conn->list_prev;
+    conn->list_prev = nullptr;
+    conn->list_next = nullptr;
+    conn->in_conn_list = false;
+}
+
+void HttpServer::release_partial_rx(Connection* conn) noexcept {
+    if (!conn || !conn->partial_rx) return;
+    conn->worker->release_partial_buf(conn->partial_rx);
+    conn->partial_rx = nullptr;
+}
+
+void HttpServer::reset_http_inc(Connection* conn) noexcept {
+    if (!conn) return;
+    if (conn->inc) {
+        conn->worker->release_inc_state(conn->inc);
+        conn->inc = nullptr;
+    }
+    conn->inc_active = false;
+    conn->request_start_ms = 0;
+    conn->hdr_end_cached = 0;
+    conn->total_len_cached = 0;
+    release_partial_rx(conn);
 }
 
 void HttpServer::conn_want_write(Connection* conn) noexcept {
@@ -473,7 +548,7 @@ void HttpServer::set_read_interest(Connection* conn, bool want_read) noexcept {
     std::uint32_t ev = want_read ? kEvRead : 0u;
     if (queued_tx_bytes(conn) > 0) ev |= kEvWrite;
     if (ev == 0) ev = kEvWrite;
-    conn->worker->loop.modify(conn->sock.native_handle(), ev);
+    conn->worker->loop.modify_handle(conn->loop_handle, ev);
 }
 
 // Resume reading/processing after backpressure drains below the low watermark.
@@ -486,6 +561,9 @@ void HttpServer::maybe_resume_read(Connection* conn) noexcept {
         if (conn->state == ConnState::Http) {
             process_http(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
                          conn->partial_rx->size());
+        } else if (conn->state == ConnState::Http2) {
+            process_h2(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
+                       conn->partial_rx->size());
         } else if (conn->state == ConnState::WebSocket) {
             process_ws(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
                        conn->partial_rx->size());
@@ -495,10 +573,10 @@ void HttpServer::maybe_resume_read(Connection* conn) noexcept {
     // (or encrypted bytes fed while read_paused in io_uring) that will NOT trigger
     // another readiness wakeup.
     if (conn->tls != nullptr && !conn->read_paused && conn->state != ConnState::Closing) {
-        std::uint8_t plain[16384];
+        std::uint8_t* plain = conn->worker->tls_plain;
         while (conn->state != ConnState::Closing && !conn->read_paused) {
             std::size_t dn = 0;
-            TlsStatus st = conn->tls->read(plain, sizeof(plain), dn);
+            TlsStatus st = conn->tls->read(plain, 16384, dn);
             if (st == TlsStatus::Ok && dn > 0) {
                 process_read_data(conn, plain, dn);
             } else {
@@ -519,17 +597,22 @@ void HttpServer::maybe_resume_read(Connection* conn) noexcept {
 
 void HttpServer::process_read_data(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
     if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
-        if (conn->partial_rx->size() + len > cfg_.max_body_size + cfg_.max_header_size) {
+        Worker* w = conn->worker;
+        if (conn->partial_rx->size() + len > cfg_.max_body_size + cfg_.max_header_size ||
+            w->partial_bytes + len > cfg_.max_total_partial_bytes) {
             conn->state = ConnState::Closing;
             return;
         }
         conn->partial_rx->append(reinterpret_cast<const char*>(data), len);
+        w->partial_bytes += len;
         auto* ptr = reinterpret_cast<std::uint8_t*>(conn->partial_rx->data());
         const std::size_t plen = conn->partial_rx->size();
         if (conn->state == ConnState::Http) process_http(conn, ptr, plen);
+        else if (conn->state == ConnState::Http2) process_h2(conn, ptr, plen);
         else if (conn->state == ConnState::WebSocket) process_ws(conn, ptr, plen);
     } else {
         if (conn->state == ConnState::Http) process_http(conn, data, len);
+        else if (conn->state == ConnState::Http2) process_h2(conn, data, len);
         else if (conn->state == ConnState::WebSocket) process_ws(conn, data, len);
     }
 }
@@ -538,7 +621,7 @@ void HttpServer::process_read_data(Connection* conn, std::uint8_t* data, std::si
 bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_t len) noexcept {
     Worker* w = conn->worker;
     bool closed = false;
-    conn->tls->feed_encrypted(data, len);
+    if (conn->tls->feed_encrypted(data, len) != len) return true; // BIO backpressure/failure: never drop bytes silently
     if (conn->state == ConnState::TlsHandshake) {
         TlsStatus hs = conn->tls->do_handshake();
         drain_tls_tx(conn);
@@ -552,11 +635,26 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
                     HttpRequest rcopy = req;
                     rcopy.params = params;
                     router_.dispatch(entry, rcopy, resp);
-                    if (req.method == HttpMethod::HEAD) {
-                        resp.body_owned.clear();
-                        resp.body_view = {};
+                    // Materialize json_write writers so H2 sends the real body
+                    // (HEAD Content-Length = would-be size, handled in Session).
+                    if (resp.body_writer != nullptr) {
+                        constexpr std::size_t kMaxWriterBody = 64u << 20;
+                        std::size_t cap2 = 8192;
+                        for (;;) {
+                            resp.body_owned.resize(cap2);
+                            std::size_t wlen = 0;
+                            resp.body_writer(resp.body_writer_ctx, resp.body_owned.data(), cap2, wlen);
+                            if (wlen <= cap2) { resp.body_owned.resize(wlen); break; }
+                            if (cap2 >= kMaxWriterBody) { resp.body_owned.clear(); break; }
+                            std::size_t next = cap2 * 2;
+                            if (wlen > next && wlen <= kMaxWriterBody) next = wlen;
+                            cap2 = next;
+                        }
+                        resp.body_view = resp.body_owned;
+                        resp.body_writer = nullptr;
+                        resp.body_writer_ctx = nullptr;
                     }
-                    add_relaxed(w->total_requests, 1);
+                    w->reqs_plain += 1;
                 });
                 conn->h2->start();
                 if (conn->h2->out_size() > 0) {
@@ -573,18 +671,20 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
             return false; // WantRead/WantWrite: needs more encrypted bytes
         }
     }
-    // Decrypt all available TLS records
-    std::uint8_t plain[16384];
+    // Decrypt all available TLS records (worker-owned scratch, not stack).
+    std::uint8_t* plain = w->tls_plain;
     while (conn->state != ConnState::Closing && !conn->read_paused) {
         std::size_t dn = 0;
-        TlsStatus st = conn->tls->read(plain, sizeof(plain), dn);
+        TlsStatus st = conn->tls->read(plain, 16384, dn);
         if (st == TlsStatus::Ok && dn > 0) {
             if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
-                if (conn->partial_rx->size() + dn > cfg_.max_body_size + cfg_.max_header_size) {
+                if (conn->partial_rx->size() + dn > cfg_.max_body_size + cfg_.max_header_size ||
+                    w->partial_bytes + dn > cfg_.max_total_partial_bytes) {
                     conn->state = ConnState::Closing;
                     break;
                 }
                 conn->partial_rx->append(reinterpret_cast<const char*>(plain), dn);
+                w->partial_bytes += dn;
                 auto* ptr = reinterpret_cast<std::uint8_t*>(conn->partial_rx->data());
                 const std::size_t plen = conn->partial_rx->size();
                 if (conn->state == ConnState::Http) process_http(conn, ptr, plen);
@@ -608,9 +708,9 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
 
 bool HttpServer::drain_tls_tx(Connection* conn) noexcept {
     if (!conn->tls) return true;
-    std::uint8_t enc_buf[16384];
+    std::uint8_t* enc_buf = conn->worker->tls_enc;
     for (;;) {
-        const std::size_t n = conn->tls->drain_encrypted(enc_buf, sizeof(enc_buf));
+        const std::size_t n = conn->tls->drain_encrypted(enc_buf, 16384);
         if (n == 0) break;
         if (!write_raw_or_queue(conn, enc_buf, n)) return false;
     }
@@ -669,7 +769,7 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
         IoResult r = conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
         if (r == IoResult::Ok) {
             sent_total += nsent;
-            add_relaxed(w->total_bytes_out, nsent);
+            w->bytes_out_plain += nsent;
         } else if (r == IoResult::WouldBlock) {
             const std::size_t rem = len - sent_total;
             // Allocate pending_tx ON DEMAND only when socket buffer is full!
@@ -734,7 +834,7 @@ void HttpServer::flush_pending(Connection* conn) noexcept {
         IoResult r = conn->sock.send_some(base + conn->tx_offset, total - conn->tx_offset, nsent);
         if (r == IoResult::Ok) {
             conn->tx_offset += nsent;
-            add_relaxed(w->total_bytes_out, nsent);
+            w->bytes_out_plain += nsent;
         } else if (r == IoResult::WouldBlock) {
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
             if (w->uring_mode) conn_want_write(conn); // re-arm POLLOUT (epoll ET re-arms via modify in write path)
@@ -758,7 +858,7 @@ void HttpServer::flush_pending(Connection* conn) noexcept {
     }
 #endif
     if (conn->read_paused) maybe_resume_read(conn);
-    else w->loop.modify(conn->sock.native_handle(), kEvRead);
+    else w->loop.modify_handle(conn->loop_handle, kEvRead);
 }
 
 void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexcept {
@@ -776,7 +876,7 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
             std::size_t nread = 0;
             IoResult r = conn->sock.recv_some(w->recv_buf.data(), w->recv_buf.size(), nread);
             if (r == IoResult::Ok) {
-                add_relaxed(w->total_bytes_in, nread);
+                w->bytes_in_plain += nread;
 
                 // Coalesce idle-timer updates to at most once per second (underflow-safe)
                 if (cfg_.idle_timeout_ms > 0 && w->now_ms >= conn->last_active_ms &&
@@ -834,20 +934,91 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
     while (offset < len && conn->state == ConnState::Http) {
         std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
 
-        // Incremental-parse shortcut: headers already parsed on a previous
-        // chunk and the exact total length is known — while the body is still
-        // arriving, skip the full reparse (was O(n^2) on slow-drip bodies).
-        if (CHTTP_UNLIKELY(conn->hdr_end_cached > 0)) {
-            if (view.size() < conn->total_len_cached) {
+        std::size_t consumed = 0;
+        ParseResult pr = ParseResult::Incomplete;
+        bool parsed_inc = false;
+
+        if (CHTTP_UNLIKELY(conn->inc != nullptr)) {
+            // Resumable incremental parse of a split request: header lines
+            // already consumed are never rescanned (offsets in `inc`).
+            Http1Parser::IncrementalState* st = conn->inc;
+            pr = Http1Parser::parse_request_incremental(view, req, consumed, *st);
+            if (st->chunked && st->headers_done) {
+                // Chunked bodies use the legacy decode path on this buffer.
+                w->release_inc_state(st);
+                conn->inc = nullptr;
+                conn->inc_active = false;
+                pr = Http1Parser::parse_request(view, req, consumed);
+            } else if (pr == ParseResult::Incomplete) {
+                const std::uint64_t nowms = w->now_ms ? w->now_ms : steady_now_ms();
+                if (st->headers_done && st->content_length > cfg_.max_body_size) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    reset_http_inc(conn);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                if (st->expect_100 && !conn->expect_continue_sent) {
+                    if (cork_pos > 0) {
+                        write_or_queue(conn, w->send_buf.data(), cork_pos);
+                        cork_pos = 0;
+                    }
+                    static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                    write_or_queue(conn, k100, sizeof(k100) - 1);
+                    conn->expect_continue_sent = true;
+                }
+                const std::size_t cap = st->headers_done
+                                            ? (cfg_.max_body_size + cfg_.max_header_size)
+                                            : cfg_.max_header_size;
+                if (CHTTP_UNLIKELY(view.size() > cap)) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    const int code = st->headers_done ? 413 : 431;
+                    auto resp_sv = b.build_response(code, "text/plain",
+                                                    code == 431 ? "Request Header Fields Too Large" : "Payload Too Large",
+                                                    false);
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    reset_http_inc(conn);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                const std::uint64_t tmo = st->headers_done ? cfg_.request_timeout_ms : cfg_.header_timeout_ms;
+                if (tmo && conn->request_start_ms && nowms >= conn->request_start_ms &&
+                    nowms - conn->request_start_ms > tmo) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    auto resp_sv = b.build_response(408, "text/plain", "Request Timeout", false);
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    reset_http_inc(conn);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
                 if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
                 return;
+            } else if (pr == ParseResult::Complete) {
+                parsed_inc = true;
+            } else {
+                req.content_length = 0; // Error path: don't let a stale CL win the 413 check below
             }
-            conn->hdr_end_cached = 0;
-            conn->total_len_cached = 0;
+        } else {
+            // Incremental-parse shortcut: headers already parsed on a previous
+            // chunk and the exact total length is known — while the body is still
+            // arriving, skip the full reparse (was O(n^2) on slow-drip bodies).
+            if (CHTTP_UNLIKELY(conn->hdr_end_cached > 0)) {
+                if (view.size() < conn->total_len_cached) {
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    return;
+                }
+                conn->hdr_end_cached = 0;
+                conn->total_len_cached = 0;
+            }
+            pr = Http1Parser::parse_request(view, req, consumed);
         }
-
-        std::size_t consumed = 0;
-        ParseResult pr = Http1Parser::parse_request(view, req, consumed);
 
         if (pr == ParseResult::Incomplete) {
             // Single header-end scan (reused for both cap enforcement and incremental cache).
@@ -896,13 +1067,55 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 return;
             }
             if (!conn->partial_rx) {
-                conn->partial_rx = new (std::nothrow) std::string(view);
+                if (w->partial_bytes + view.size() > cfg_.max_total_partial_bytes) {
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx = w->acquire_partial_buf();
+                if (!conn->partial_rx) {
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx->assign(view.data(), view.size());
+                w->partial_bytes += conn->partial_rx->size();
+                conn->request_start_ms = w->now_ms ? w->now_ms : steady_now_ms();
             } else if (offset > 0) {
+                const std::size_t before = conn->partial_rx->size();
                 conn->partial_rx->erase(0, offset);
+                w->partial_bytes -= (before - conn->partial_rx->size());
             }
             if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            // Absolute deadlines: header drip (Slowloris) and whole-request drip.
+            {
+                const std::uint64_t tmo = headers_complete ? cfg_.request_timeout_ms : cfg_.header_timeout_ms;
+                const std::uint64_t nowms = w->now_ms ? w->now_ms : steady_now_ms();
+                if (tmo && conn->request_start_ms && nowms >= conn->request_start_ms &&
+                    nowms - conn->request_start_ms > tmo) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    auto resp_sv = b.build_response(408, "text/plain", "Request Timeout", false);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    reset_http_inc(conn);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+            }
+            // Hand off to the resumable parser for subsequent chunks
+            // (chunked bodies stay on the legacy decode-restart path).
+            if (conn->inc == nullptr && !req.chunked) {
+                conn->inc = w->acquire_inc_state();
+                if (conn->inc) {
+                    conn->inc->reset();
+                    conn->inc_active = true;
+                    std::size_t dummy_consumed = 0;
+                    (void)Http1Parser::parse_request_incremental(
+                        std::string_view(conn->partial_rx->data(), conn->partial_rx->size()),
+                        req, dummy_consumed, *conn->inc);
+                }
+            }
             // Cache complete-headers state so body drip doesn't reparse from 0.
-            if (headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
+            if (conn->inc == nullptr && headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
                 const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
                 if (hend <= cfg_.max_header_size) {
                     conn->hdr_end_cached = hend;
@@ -960,11 +1173,21 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     // Process any pipelined WS frames right away (erase HTTP prefix first so partial_rx stays aligned!)
                     if (offset < len) {
                         if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
+                            const std::size_t before = conn->partial_rx->size();
                             conn->partial_rx->erase(0, offset);
+                            w->partial_bytes -= (before - conn->partial_rx->size());
                             process_ws(conn, reinterpret_cast<std::uint8_t*>(conn->partial_rx->data()),
                                        conn->partial_rx->size());
                         } else {
                             process_ws(conn, data + offset, len - offset);
+                        }
+                        // HTTP incremental state ends at upgrade (buffer may
+                        // now be owned by the WS partial path: don't release it).
+                        if (conn->inc) {
+                            w->release_inc_state(conn->inc);
+                            conn->inc = nullptr;
+                            conn->inc_active = false;
+                            conn->request_start_ms = 0;
                         }
                         return;
                     }
@@ -991,8 +1214,24 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     conn->state = ConnState::Closing;
                     return;
                 }
-                if (!conn->partial_rx) conn->partial_rx = new (std::nothrow) std::string(view);
-                else if (offset > 0) conn->partial_rx->erase(0, offset);
+                if (!conn->partial_rx) {
+                    if (w->partial_bytes + view.size() > cfg_.max_total_partial_bytes) {
+                        conn->state = ConnState::Closing;
+                        return;
+                    }
+                    conn->partial_rx = w->acquire_partial_buf();
+                    if (!conn->partial_rx) {
+                        conn->state = ConnState::Closing;
+                        return;
+                    }
+                    conn->partial_rx->assign(view.data(), view.size());
+                    w->partial_bytes += conn->partial_rx->size();
+                    conn->request_start_ms = w->now_ms ? w->now_ms : steady_now_ms();
+                } else if (offset > 0) {
+                    const std::size_t before = conn->partial_rx->size();
+                    conn->partial_rx->erase(0, offset);
+                    w->partial_bytes -= (before - conn->partial_rx->size());
+                }
                 if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
                 return;
             }
@@ -1026,7 +1265,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 std::memcpy(&hi, req.path.data() + 8, 8);
                 if (plen < 16) hi &= ((1ULL << ((plen - 8) * 8)) - 1ULL);
             }
-            auto& slot = w->route_cache[(lo ^ (lo >> 32) ^ plen) & 7];
+            auto& slot = w->route_cache[((lo ^ (lo >> 32) ^ hi * 0x9e3779b97f4a7c15ULL ^ plen * 0x100000001b3ULL) >> 58) & 63];
             if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == plen &&
                              slot.lo == lo && slot.hi == hi)) {
                 entry = slot.entry;
@@ -1095,7 +1334,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 kind = -1;
             }
             if (CHTTP_LIKELY(kind >= 0)) {
-                const std::int64_t date_sec = cfg_.send_date_header ? DateCache::current_sec() : 0;
+                const std::int64_t date_sec = cfg_.send_date_header ? w->date_sec_cached : 0;
                 if (CHTTP_UNLIKELY(kind != w->tmpl_kind || w->tmpl_keep_alive != req.keep_alive ||
                                    date_sec != w->tmpl_date_sec)) {
                     Http1Builder tb(w->tmpl_prefix, sizeof(w->tmpl_prefix));
@@ -1117,50 +1356,48 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     w->tmpl_full_body_len = static_cast<std::size_t>(-1);
                 }
                 if (CHTTP_UNLIKELY(resp.body_writer != nullptr)) {
-                    // Zero-copy direct-to-send_buf writer (e.g. JsonWriter straight into cork buffer).
-                    const std::size_t hdr_base = w->tmpl_prefix_len + 2 + w->tmpl_suffix_len;
-                    if (cork_pos + hdr_base + 128 > cork_cap && cork_pos > 0) {
+                    // Direct-to-cork writer with a 20-byte digit reserve:
+                    // body is written at its final offset, then only the
+                    // tiny suffix (<=23 B) shifts left over the unused
+                    // reserve — the body is never memmoved.
+                    constexpr std::size_t kDigitReserve = 20;
+                    const std::size_t hdr_reserve = w->tmpl_prefix_len + kDigitReserve + w->tmpl_suffix_len;
+                    if (cork_pos + hdr_reserve + 128 > cork_cap && cork_pos > 0) {
                         write_or_queue(conn, w->send_buf.data(), cork_pos);
                         cork_pos = 0;
                     }
-                    if (cork_pos + hdr_base + 128 <= cork_cap) {
+                    if (cork_pos + hdr_reserve + 128 <= cork_cap) {
                         char* base = w->send_buf.data() + cork_pos;
                         copy_prefix_fast(base, w->tmpl_prefix, w->tmpl_prefix_len);
                         char* len_dst = base + w->tmpl_prefix_len;
-                        char* suf_dst = len_dst + 2;
+                        char* suf_dst = len_dst + kDigitReserve;
                         if (CHTTP_LIKELY(w->tmpl_suffix_len == 4)) {
                             std::memcpy(suf_dst, "\r\n\r\n", 4);
                         } else {
                             copy_bytes(suf_dst, w->tmpl_suffix, w->tmpl_suffix_len);
                         }
                         char* body_dst = suf_dst + w->tmpl_suffix_len;
-                        const std::size_t body_cap = cork_cap - (cork_pos + hdr_base);
+                        const std::size_t body_cap = cork_cap - (cork_pos + hdr_reserve);
                         std::size_t blen = 0;
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
                         if (CHTTP_LIKELY(blen <= body_cap)) {
+                            char numbuf[24];
+                            std::size_t numlen = 0;
                             if (CHTTP_LIKELY(blen >= 10 && blen < 100)) {
-                                // Common small JSON payload (10..99 B): patch 2 digits in place, zero division!
-                                std::memcpy(len_dst, kDigits2 + blen * 2, 2);
-                                cork_pos += hdr_base + blen;
-                                built_fast = true;
+                                std::memcpy(numbuf, kDigits2 + blen * 2, 2);
+                                numlen = 2;
                             } else if (blen < 10) {
-                                len_dst[0] = static_cast<char>('0' + blen);
-                                std::memmove(len_dst + 1, suf_dst, w->tmpl_suffix_len + blen);
-                                cork_pos += w->tmpl_prefix_len + 1 + w->tmpl_suffix_len + blen;
-                                built_fast = true;
+                                numbuf[0] = static_cast<char>('0' + blen);
+                                numlen = 1;
                             } else {
-                                char numbuf[24];
                                 const auto [np, ec] = std::to_chars(numbuf, numbuf + sizeof(numbuf), blen);
                                 (void)ec;
-                                const std::size_t numlen = static_cast<std::size_t>(np - numbuf);
-                                const std::size_t shift = numlen - 2;
-                                if (cork_pos + hdr_base + blen + shift <= cork_cap) {
-                                    std::memmove(suf_dst + shift, suf_dst, w->tmpl_suffix_len + blen);
-                                    copy_bytes(len_dst, numbuf, numlen);
-                                    cork_pos += hdr_base + blen + shift;
-                                    built_fast = true;
-                                }
+                                numlen = static_cast<std::size_t>(np - numbuf);
                             }
+                            std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                            copy_bytes(len_dst, numbuf, numlen);
+                            cork_pos += w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
+                            built_fast = true;
                         }
                     }
                     if (!built_fast) {
@@ -1233,8 +1470,34 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         if (built_fast) {
             // Response already corked via the template fast path above.
         } else {
-            const std::size_t est_size = body.size() + 256 + resp.extra_headers.size() * 64;
-            if (CHTTP_LIKELY(cork_pos + est_size <= cork_cap)) {
+            // Exact wire size (mirrors Http1Builder::build_response): the old
+            // body+256+64/extra guess could under-size the builder and
+            // silently drop the whole response on long extra headers.
+            auto digits10 = [](std::size_t v) noexcept {
+                std::size_t d = 1;
+                while (v >= 10) { v /= 10; ++d; }
+                return d;
+            };
+            const std::size_t clen = cl_override.value_or(body.size());
+            std::size_t need = body.size();
+            need += (resp.status_code == 200)
+                        ? 17
+                        : (9 + digits10(static_cast<std::size_t>(resp.status_code)) + 1 +
+                           status_reason(resp.status_code).size() + 2);
+            if (cfg_.send_date_header) need += 37;
+            if (!resp.content_type.empty()) {
+                need += 14 + resp.content_type.size() + 18 + digits10(clen);
+            } else {
+                need += 16 + digits10(clen);
+            }
+            if (req.keep_alive && resp.extra_headers.empty()) {
+                need += 4;
+            } else {
+                need += req.keep_alive ? 2 : 21;
+                for (const auto& h : resp.extra_headers) need += h.name.size() + 2 + h.value.size() + 2;
+                need += 2;
+            }
+            if (CHTTP_LIKELY(cork_pos + need <= cork_cap)) {
                 Http1Builder builder(w->send_buf.data() + cork_pos, cork_cap - cork_pos);
                 auto wire = builder.build_response(
                     resp.status_code, resp.content_type, body,
@@ -1246,7 +1509,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     write_or_queue(conn, w->send_buf.data(), cork_pos);
                     cork_pos = 0;
                 }
-                if (est_size <= cork_cap) {
+                if (need <= cork_cap) {
                     Http1Builder builder(w->send_buf.data(), cork_cap);
                     auto wire = builder.build_response(
                         resp.status_code, resp.content_type, body,
@@ -1254,22 +1517,51 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         cl_override, cfg_.send_date_header);
                     cork_pos = wire.size();
                 } else {
-                    char* out_ptr = w->arena.alloc_chars(est_size);
-                    Http1Builder builder(out_ptr, est_size);
+                    // Reusable grow-only scratch: zero malloc after warmup
+                    // (was an arena overflow malloc+free per large response).
+                    std::string& scratch = w->tx_scratch;
+                    if (scratch.size() < need) scratch.resize(need);
+                    Http1Builder builder(scratch.data(), need);
                     auto wire = builder.build_response(
                         resp.status_code, resp.content_type, body,
                         req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
                         cl_override, cfg_.send_date_header);
                     if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
-                    // Immediately reclaim large overflow blocks instead of pinning until next request.
-                    if (w->arena.has_overflow()) w->arena.reset();
+                    if (scratch.capacity() > (4u << 20)) std::string{}.swap(scratch);
                 }
             }
         }
 
-        offset += consumed;
+        if (parsed_inc) {
+            if (conn->inc) {
+                w->release_inc_state(conn->inc);
+                conn->inc = nullptr;
+                conn->inc_active = false;
+            }
+            conn->request_start_ms = 0;
+            conn->hdr_end_cached = 0;
+            conn->total_len_cached = 0;
+            if (consumed < len && conn->partial_rx != nullptr &&
+                data == reinterpret_cast<std::uint8_t*>(conn->partial_rx->data())) {
+                // Pipelined remainder already in the partial buffer: shift
+                // it to the front once and continue parsing from there.
+                const std::size_t before = conn->partial_rx->size();
+                conn->partial_rx->erase(0, consumed);
+                w->partial_bytes -= (before - conn->partial_rx->size());
+                data = reinterpret_cast<std::uint8_t*>(conn->partial_rx->data());
+                len = conn->partial_rx->size();
+                buf_end = reinterpret_cast<const char*>(data) + len;
+                offset = 0;
+            } else {
+                const bool has_remainder = consumed < len;
+                release_partial_rx(conn);
+                offset = has_remainder ? consumed : len;
+            }
+        } else {
+            offset += consumed;
+        }
         conn->expect_continue_sent = false;
-        add_relaxed(w->total_requests, 1);
+        w->reqs_plain += 1;
 
         if (!req.keep_alive) {
             conn->state = ConnState::Closing;
@@ -1287,10 +1579,18 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             if (queued_tx_bytes(conn) > cfg_.max_pending_tx) {
                 if (offset < len) {
                     if (!conn->partial_rx) {
-                        conn->partial_rx = new (std::nothrow) std::string(
-                            reinterpret_cast<const char*>(data + offset), len - offset);
+                        if (w->partial_bytes + (len - offset) <= cfg_.max_total_partial_bytes) {
+                            conn->partial_rx = w->acquire_partial_buf();
+                            if (conn->partial_rx) {
+                                conn->partial_rx->assign(reinterpret_cast<const char*>(data + offset), len - offset);
+                                w->partial_bytes += conn->partial_rx->size();
+                                conn->request_start_ms = w->now_ms ? w->now_ms : steady_now_ms();
+                            }
+                        }
                     } else if (offset > 0) {
+                        const std::size_t before = conn->partial_rx->size();
                         conn->partial_rx->erase(0, offset);
+                        w->partial_bytes -= (before - conn->partial_rx->size());
                     }
                     if (!conn->partial_rx) conn->state = ConnState::Closing;
                 }
@@ -1312,9 +1612,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         write_or_queue(conn, w->send_buf.data(), cork_pos);
     }
 
-    if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
-        delete conn->partial_rx;
-        conn->partial_rx = nullptr;
+    if (CHTTP_UNLIKELY(conn->partial_rx != nullptr || conn->inc != nullptr)) {
+        reset_http_inc(conn);
     }
 }
 
@@ -1348,8 +1647,23 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
 
         if (st == ws::DecodeStatus::Incomplete) {
             std::string_view rem(reinterpret_cast<const char*>(data + offset), len - offset);
-            if (!conn->partial_rx) conn->partial_rx = new (std::nothrow) std::string(rem);
-            else if (offset > 0) conn->partial_rx->erase(0, offset);
+            if (!conn->partial_rx) {
+                if (w->partial_bytes + rem.size() > cfg_.max_total_partial_bytes) {
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx = w->acquire_partial_buf();
+                if (!conn->partial_rx) {
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx->assign(rem.data(), rem.size());
+                w->partial_bytes += conn->partial_rx->size();
+            } else if (offset > 0) {
+                const std::size_t before = conn->partial_rx->size();
+                conn->partial_rx->erase(0, offset);
+                w->partial_bytes -= (before - conn->partial_rx->size());
+            }
             return;
         }
         if (st == ws::DecodeStatus::Error || !frame.masked) {
@@ -1358,7 +1672,7 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
             break;
         }
 
-        add_relaxed(w->ws_messages_in, 1);
+        w->ws_in_plain += 1;
 
         // Deliver one complete (possibly reassembled) data message.
         auto deliver = [&](ws::Opcode op, std::string_view payload) -> bool {
@@ -1374,21 +1688,21 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                 ws_handler_(op, payload, reply, reply_op);
                 if (!reply.empty()) {
                     const std::size_t need = reply.size() + 16;
-                    std::string encoded;
                     std::uint8_t* dst = nullptr;
                     std::size_t cap = 0;
                     if (need <= w->send_buf.size()) {
                         dst = reinterpret_cast<std::uint8_t*>(w->send_buf.data());
                         cap = w->send_buf.size();
                     } else {
-                        encoded.resize(need);
-                        dst = reinterpret_cast<std::uint8_t*>(encoded.data());
+                        // Reuse the worker TX scratch (was a fresh string alloc).
+                        if (w->tx_scratch.size() < need) w->tx_scratch.resize(need);
+                        dst = reinterpret_cast<std::uint8_t*>(w->tx_scratch.data());
                         cap = need;
                     }
                     const std::size_t n = ws::encode_frame(dst, cap, reply_op, reply.data(), reply.size(), true, false);
                     if (n > 0) {
                         write_or_queue(conn, dst, n);
-                        add_relaxed(w->ws_messages_out, 1);
+                        w->ws_out_plain += 1;
                     }
                 }
                 if (CHTTP_UNLIKELY(reply.capacity() > 65536)) {
@@ -1451,18 +1765,28 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
         offset += consumed;
         if (CHTTP_UNLIKELY(conn->read_paused && offset < len)) {
             if (!conn->partial_rx) {
-                conn->partial_rx = new (std::nothrow) std::string(
-                    reinterpret_cast<const char*>(data + offset), len - offset);
+                if (w->partial_bytes + (len - offset) > cfg_.max_total_partial_bytes) {
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx = w->acquire_partial_buf();
+                if (!conn->partial_rx) {
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+                conn->partial_rx->assign(reinterpret_cast<const char*>(data + offset), len - offset);
+                w->partial_bytes += conn->partial_rx->size();
             } else {
+                const std::size_t before = conn->partial_rx->size();
                 conn->partial_rx->erase(0, offset);
+                w->partial_bytes -= (before - conn->partial_rx->size());
             }
             return;
         }
     }
 
     if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
-        delete conn->partial_rx;
-        conn->partial_rx = nullptr;
+        release_partial_rx(conn);
     }
 }
 
@@ -1502,8 +1826,11 @@ void HttpServer::close_conn(Connection* conn) noexcept {
         conn->ws_ping_timer = nullptr;
     }
     conn->ws_awaiting_pong = false;
-    w->loop.remove(conn->sock.native_handle());
+    reset_http_inc(conn); // return pooled partial buffer + parser state first
+    w->loop.remove_handle(conn->loop_handle);
+    conn->loop_handle = 0;
     conn->sock.close();
+    unlink_conn(conn);
     w->conn_pool.release(conn);
     w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
 }
@@ -1577,6 +1904,8 @@ void HttpServer::maybe_release_deferred(Worker* w, Connection* conn) noexcept {
     for (std::size_t i = 0; i < vec.size(); ++i) {
         if (vec[i] == conn) { vec[i] = vec.back(); vec.pop_back(); break; }
     }
+    reset_http_inc(conn);
+    unlink_conn(conn);
     w->conn_pool.release(conn);
     w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
 }
@@ -1777,7 +2106,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     u.free_tx[u.free_tx_count++] = slot;
                     maybe_release_deferred(w, conn);
                 } else if (res > 0) {
-                    add_relaxed(w->total_bytes_out, static_cast<std::uint64_t>(res));
+                    w->bytes_out_plain += static_cast<std::uint64_t>(res);
                     const std::size_t nsent = static_cast<std::size_t>(res);
                     if (CHTTP_UNLIKELY(nsent < op.len)) {
                         // Partial send: re-submit the remaining bytes from the same slice.
@@ -1844,7 +2173,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     recycle_slice(conn);
                     maybe_release_deferred(w, conn);
                 } else if (res > 0) {
-                    add_relaxed(w->total_bytes_in, static_cast<std::uint64_t>(res));
+                    w->bytes_in_plain += static_cast<std::uint64_t>(res);
                     if (cfg_.idle_timeout_ms > 0 && w->now_ms >= conn->last_active_ms &&
                         w->now_ms - conn->last_active_ms >= 1000) {
                         conn->last_active_ms = w->now_ms;
@@ -1858,15 +2187,21 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     if (CHTTP_UNLIKELY(conn->read_paused)) {
                         // Recv was already in flight when backpressure engaged: stash bytes without processing.
                         if (conn->tls != nullptr) {
-                            conn->tls->feed_encrypted(data, static_cast<std::size_t>(res));
+                            if (conn->tls->feed_encrypted(data, static_cast<std::size_t>(res)) !=
+                                static_cast<std::size_t>(res)) {
+                                closing = true;
+                            }
                         } else {
-                            if (!conn->partial_rx) conn->partial_rx = new (std::nothrow) std::string();
+                            if (!conn->partial_rx) conn->partial_rx = w->acquire_partial_buf();
                             if (!conn->partial_rx ||
                                 conn->partial_rx->size() + static_cast<std::size_t>(res) >
-                                    cfg_.max_body_size + cfg_.max_header_size) {
+                                    cfg_.max_body_size + cfg_.max_header_size ||
+                                w->partial_bytes + static_cast<std::size_t>(res) >
+                                    cfg_.max_total_partial_bytes) {
                                 closing = true;
                             } else {
                                 conn->partial_rx->append(reinterpret_cast<const char*>(data), static_cast<std::size_t>(res));
+                                w->partial_bytes += static_cast<std::size_t>(res);
                             }
                         }
                     } else if (conn->tls != nullptr) {
@@ -1914,8 +2249,14 @@ void HttpServer::uring_loop(Worker* w) noexcept {
             if (CHTTP_UNLIKELY(w->now_ms - w->last_date_ms >= 1000)) {
                 w->last_date_ms = w->now_ms;
                 DateCache::refresh();
+                w->date_sec_cached = DateCache::current_sec();
             }
         }
+        w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+        w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+        w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+        w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+        w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
         w->loop.timers().tick(w->now_ms);
     }
 
@@ -1924,6 +2265,24 @@ void HttpServer::uring_loop(Worker* w) noexcept {
     }
     u.pending_accept_fds.clear();
     u.pending_accept_head = 0;
+    // Graceful drain (ring is about to be torn down, so deferred slots can
+    // be released physically now): close every live connection's fd so
+    // clients see FIN instead of a leaked socket in a freed slab.
+    while (w->conn_head != nullptr) {
+        Connection* conn = w->conn_head;
+        reset_http_inc(conn);
+        unlink_conn(conn);
+        if (conn->sock.valid()) {
+            if (conn->tls) {
+                conn->tls->shutdown();
+                drain_tls_tx(conn);
+            }
+            conn->sock.shutdown(2);
+            conn->sock.close();
+        }
+        w->conn_pool.release(conn);
+        w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
+    }
     ::io_uring_queue_exit(&ring);
     u.initialized = false;
     w->uring_mode = false;
