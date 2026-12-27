@@ -573,7 +573,14 @@ void HttpServer::maybe_resume_read(Connection* conn) noexcept {
     // (or encrypted bytes fed while read_paused in io_uring) that will NOT trigger
     // another readiness wakeup.
     if (conn->tls != nullptr && !conn->read_paused && conn->state != ConnState::Closing) {
-        std::uint8_t* plain = conn->worker->tls_plain;
+        if (CHTTP_UNLIKELY(conn->worker->tls_plain.size() == 0)) {
+            conn->worker->tls_plain = RawBuf<std::uint8_t>(16384);
+        }
+        std::uint8_t* plain = conn->worker->tls_plain.data();
+        if (CHTTP_UNLIKELY(!plain)) {
+            conn->state = ConnState::Closing;
+            return;
+        }
         while (conn->state != ConnState::Closing && !conn->read_paused) {
             std::size_t dn = 0;
             TlsStatus st = conn->tls->read(plain, 16384, dn);
@@ -672,7 +679,11 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
         }
     }
     // Decrypt all available TLS records (worker-owned scratch, not stack).
-    std::uint8_t* plain = w->tls_plain;
+    if (CHTTP_UNLIKELY(w->tls_plain.size() == 0)) {
+        w->tls_plain = RawBuf<std::uint8_t>(16384);
+    }
+    std::uint8_t* plain = w->tls_plain.data();
+    if (CHTTP_UNLIKELY(!plain)) return true;
     while (conn->state != ConnState::Closing && !conn->read_paused) {
         std::size_t dn = 0;
         TlsStatus st = conn->tls->read(plain, 16384, dn);
@@ -708,7 +719,11 @@ bool HttpServer::feed_tls(Connection* conn, const std::uint8_t* data, std::size_
 
 bool HttpServer::drain_tls_tx(Connection* conn) noexcept {
     if (!conn->tls) return true;
-    std::uint8_t* enc_buf = conn->worker->tls_enc;
+    if (CHTTP_UNLIKELY(conn->worker->tls_enc.size() == 0)) {
+        conn->worker->tls_enc = RawBuf<std::uint8_t>(16384);
+    }
+    std::uint8_t* enc_buf = conn->worker->tls_enc.data();
+    if (CHTTP_UNLIKELY(!enc_buf)) return false;
     for (;;) {
         const std::size_t n = conn->tls->drain_encrypted(enc_buf, 16384);
         if (n == 0) break;
@@ -1355,7 +1370,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     w->tmpl_date_sec      = date_sec;
                     w->tmpl_full_body_len = static_cast<std::size_t>(-1);
                 }
-                if (CHTTP_UNLIKELY(resp.body_writer != nullptr)) {
+                if (resp.body_writer != nullptr) {
                     // Direct-to-cork writer with a 20-byte digit reserve:
                     // body is written at its final offset, then only the
                     // tiny suffix (<=23 B) shifts left over the unused
@@ -1395,6 +1410,9 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                                 numlen = static_cast<std::size_t>(np - numbuf);
                             }
                             std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                            if (CHTTP_LIKELY(numlen != kDigitReserve)) {
+                                std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                            }
                             copy_bytes(len_dst, numbuf, numlen);
                             cork_pos += w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
                             built_fast = true;

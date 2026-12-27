@@ -253,9 +253,10 @@ private:
         // Reusable grow-only scratch for oversized responses (no malloc
         // per large request after warmup; capacity = high-water mark).
         std::string                               tx_scratch;
-        // Worker-owned TLS scratch (avoids 16 KB stack arrays per TLS event).
-        alignas(kCacheLineSize) std::uint8_t      tls_plain[16384];
-        alignas(kCacheLineSize) std::uint8_t      tls_enc[16384];
+        // Worker-owned TLS scratch (lazily allocated on first TLS event:
+        // 0 B / 0 RSS for plain HTTP workers, avoids 16 KB stack arrays on TLS).
+        RawBuf<std::uint8_t>                      tls_plain;
+        RawBuf<std::uint8_t>                      tls_enc;
         // Pooled split-request buffers + incremental parser states:
         // capacities are retained across requests instead of malloc/free
         // churn per split request.

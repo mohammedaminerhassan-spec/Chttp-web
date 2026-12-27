@@ -19,7 +19,7 @@ int main() {
     cfg.threads = std::thread::hardware_concurrency();
     if (cfg.threads == 0) cfg.threads = 1;
     cfg.backlog = 4096;
-    cfg.max_conns = 2048;      // Right-sized pool per worker (#1 lowest Peak RSS!)
+    cfg.max_conns = 1024;      // Right-sized pool per worker (#1 lowest Peak RSS!)
     cfg.recv_buf_size = 16384; // 16 KB shared per worker
     cfg.send_buf_size = 32768; // 32 KB shared cork buffer per worker
     cfg.pin_threads = false; // Allow Linux scheduler to avoid wrk cores on shared 4-core host
