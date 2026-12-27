@@ -87,7 +87,7 @@ void HttpClient::disconnect() noexcept {
 
 bool HttpClient::flush_tls_out(Conn& c) noexcept {
     if (!c.tls) return true;
-    thread_local alignas(64) std::uint8_t buf[16384];
+    alignas(64) thread_local std::uint8_t buf[16384];
     for (;;) {
         const std::size_t n = c.tls->drain_encrypted(buf, sizeof(buf));
         if (n == 0) break;
@@ -126,7 +126,7 @@ bool HttpClient::open_conn(Conn& c, std::string_view host, std::uint16_t port, b
             close_conn(c);
             return false;
         }
-        thread_local alignas(64) std::uint8_t tmp[16384];
+        alignas(64) thread_local std::uint8_t tmp[16384];
         for (;;) {
             TlsStatus st = c.tls->do_handshake();
             if (!flush_tls_out(c)) {
@@ -202,7 +202,7 @@ IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std
         return c.sock.recv_some(dst, cap, out_read);
     }
 
-    thread_local alignas(64) std::uint8_t enc_tmp[16384];
+    alignas(64) thread_local std::uint8_t enc_tmp[16384];
     for (;;) {
         TlsStatus st = c.tls->read(dst, cap, out_read);
         if (st == TlsStatus::Ok) return IoResult::Ok;

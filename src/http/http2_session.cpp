@@ -493,7 +493,7 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
 
     // Coalesced WINDOW_UPDATE: refill only once the window drops below half.
     const std::int64_t init_win = static_cast<std::int64_t>(local_settings_.initial_window_size);
-    auto refill = [this](std::int32_t& win, std::uint32_t sid) noexcept {
+    auto refill = [this, init_win](std::int32_t& win, std::uint32_t sid) noexcept {
         if (win >= 0 && static_cast<std::int64_t>(win) < init_win / 2) {
             const std::int64_t inc = init_win - static_cast<std::int64_t>(win);
             if (inc > 0) {

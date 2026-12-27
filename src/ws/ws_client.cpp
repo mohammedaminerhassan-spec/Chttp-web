@@ -36,7 +36,7 @@ std::string make_random_ws_key() noexcept {
 
 bool WsClient::flush_tls_out() noexcept {
     if (!tls_) return true;
-    thread_local alignas(64) std::uint8_t buf[16384];
+    alignas(64) thread_local std::uint8_t buf[16384];
     for (;;) {
         const std::size_t n = tls_->drain_encrypted(buf, sizeof(buf));
         if (n == 0) break;
@@ -80,7 +80,7 @@ bool WsClient::send_all(const std::uint8_t* data, std::size_t len) noexcept {
 IoResult WsClient::ws_recv(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
     out_read = 0;
     if (!(use_tls_ && tls_)) return sock_.recv_some(dst, cap, out_read);
-    thread_local alignas(64) std::uint8_t enc[16384];
+    alignas(64) thread_local std::uint8_t enc[16384];
     for (;;) {
         const TlsStatus st = tls_->read(dst, cap, out_read);
         if (st == TlsStatus::Ok) return IoResult::Ok;
@@ -122,7 +122,7 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
             close();
             return false;
         }
-        thread_local alignas(64) std::uint8_t hs_tmp[16384];
+        alignas(64) thread_local std::uint8_t hs_tmp[16384];
         for (;;) {
             const TlsStatus st = tls_->do_handshake();
             if (!flush_tls_out()) {

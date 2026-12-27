@@ -144,6 +144,7 @@ private:
         // Incremental HTTP parser state (heap, pooled per worker; allocated
         // only while a request is split across recv chunks).
         Http1Parser::IncrementalState* inc = nullptr;
+        bool                   inc_active     = false; // mirrors inc != nullptr (kept in sync at every transition)
         std::uint64_t          loop_handle    = 0; // EventLoop registration handle (generation-checked)
         std::uint64_t          request_start_ms = 0; // first partial byte of current request (deadlines)
         Connection*            list_prev      = nullptr; // intrusive active-conn list (graceful drain)
