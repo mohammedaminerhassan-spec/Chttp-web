@@ -96,6 +96,7 @@ private:
     std::size_t                                max_body_size_    = 1024 * 1024;
     std::size_t                                in_off_           = 0;
     std::size_t                                out_off_          = 0;
+    std::uint32_t                              expect_continuation_sid_ = 0;
     std::vector<std::uint8_t>                  in_buf_;
     std::vector<std::uint8_t>                  out_buf_;
     std::unordered_map<std::uint32_t, StreamBuffer> streams_;

@@ -14,9 +14,6 @@
   #include <sched.h>
   #include <sys/epoll.h>
   #include <unistd.h>
-  #ifndef EPOLLBUSYWAIT
-    #define EPOLLBUSYWAIT 0x00400000u // linux/eventpoll.h (some glibc headers omit it)
-  #endif
 #endif
 
 namespace chttp {
@@ -55,7 +52,7 @@ bool EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, v
     ev.data.u64 = static_cast<std::uint64_t>(fd);
     ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
                 ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET | EPOLLBUSYWAIT);
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
         return false;
     }
@@ -82,7 +79,7 @@ bool EventLoop::modify(chttp_socket_t fd, std::uint32_t events) noexcept {
     ev.data.u64 = static_cast<std::uint64_t>(fd);
     ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
                 ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET | EPOLLBUSYWAIT);
+                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
     return ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) == 0;
 #else
     for (auto& e : entries_) {

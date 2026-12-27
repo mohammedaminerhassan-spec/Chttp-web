@@ -241,6 +241,12 @@ TlsStatus TlsSession::write(const std::uint8_t* src, std::size_t len, std::size_
     return TlsStatus::Error;
 }
 
+std::size_t TlsSession::pending_decrypted() const noexcept {
+    if (!ssl_) return 0;
+    const int n = SSL_pending(static_cast<SSL*>(ssl_));
+    return n > 0 ? static_cast<std::size_t>(n) : 0;
+}
+
 void TlsSession::shutdown() noexcept {
     if (ssl_) SSL_shutdown(static_cast<SSL*>(ssl_));
 }
@@ -264,6 +270,7 @@ std::size_t TlsSession::drain_encrypted(std::uint8_t*, std::size_t) noexcept { r
 TlsStatus TlsSession::do_handshake() noexcept { return TlsStatus::Error; }
 TlsStatus TlsSession::read(std::uint8_t*, std::size_t, std::size_t&) noexcept { return TlsStatus::Error; }
 TlsStatus TlsSession::write(const std::uint8_t*, std::size_t, std::size_t&) noexcept { return TlsStatus::Error; }
+std::size_t TlsSession::pending_decrypted() const noexcept { return 0; }
 void TlsSession::shutdown() noexcept {}
 } // namespace chttp
 

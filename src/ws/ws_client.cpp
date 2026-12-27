@@ -107,9 +107,18 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
             return false;
         }
         const std::string_view chdr = resp.get_header("Connection");
-        if (!simd::eq_icase_lower_lit(chdr, "upgrade") &&
-            chdr.find("Upgrade") == std::string_view::npos &&
-            chdr.find("upgrade") == std::string_view::npos) {
+        bool has_upgrade = false;
+        std::string_view cv = chdr;
+        while (!cv.empty()) {
+            const std::size_t comma = cv.find(',');
+            std::string_view part = (comma == std::string_view::npos) ? cv : cv.substr(0, comma);
+            while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+            while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+            if (simd::eq_icase_lower_lit(part, "upgrade")) { has_upgrade = true; break; }
+            if (comma == std::string_view::npos) break;
+            cv.remove_prefix(comma + 1);
+        }
+        if (!has_upgrade) {
             close();
             return false;
         }
@@ -253,6 +262,9 @@ void WsClient::close() noexcept {
     }
     sock_.close();
     recv_buf_.clear();
+    if (recv_buf_.capacity() > 65536) recv_buf_.shrink_to_fit();
+    send_buf_.clear();
+    if (send_buf_.capacity() > 65536) send_buf_.shrink_to_fit();
     recv_off_ = 0;
 }
 

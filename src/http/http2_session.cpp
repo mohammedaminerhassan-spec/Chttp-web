@@ -10,6 +10,7 @@ Session::Session(Role role, Settings local) noexcept
     , local_settings_(local)
     , hpack_enc_(local.header_table_size)
     , hpack_dec_(local.header_table_size) {
+    hpack_dec_.set_max_header_list_size(local.max_header_list_size);
     if (role_ == Role::Server) {
         next_stream_id_ = 2;
     } else {
@@ -94,6 +95,13 @@ bool Session::feed(const std::uint8_t* data, std::size_t len) noexcept {
 }
 
 void Session::handle_frame(const FrameHeader& hdr, const std::uint8_t* payload) noexcept {
+    // RFC 9113 §6.10: while awaiting CONTINUATION on a stream, no other frame may intervene.
+    if (expect_continuation_sid_ != 0 &&
+        (hdr.type != FrameType::Continuation || hdr.stream_id != expect_continuation_sid_)) {
+        send_goaway(ErrorCode::ProtocolError);
+        closed_ = true;
+        return;
+    }
     switch (hdr.type) {
         case FrameType::Settings:     handle_settings(hdr, payload); break;
         case FrameType::Headers:      handle_headers(hdr, payload); break;
@@ -102,6 +110,14 @@ void Session::handle_frame(const FrameHeader& hdr, const std::uint8_t* payload) 
         case FrameType::WindowUpdate: handle_window_update(hdr, payload); break;
         case FrameType::RstStream:    handle_rst_stream(hdr, payload); break;
         case FrameType::GoAway:       closed_ = true; break;
+        case FrameType::Continuation:
+            if (expect_continuation_sid_ == 0) {
+                send_goaway(ErrorCode::ProtocolError);
+                closed_ = true;
+                return;
+            }
+            if (hdr.flags & kFlagEndHeaders) expect_continuation_sid_ = 0;
+            break;
         default: break; // ignore unknown extension frames per RFC 9113
     }
 }
@@ -124,14 +140,28 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
             case 0x1: peer_settings_.header_table_size = val; hpack_enc_.set_max_table_bytes(val); break;
             case 0x2: peer_settings_.enable_push = val; break;
             case 0x3: peer_settings_.max_concurrent_streams = val; break;
-            case 0x4:
+            case 0x4: {
                 if (val > 0x7FFFFFFFu) {
                     send_goaway(ErrorCode::FlowControlError);
                     closed_ = true;
                     return;
                 }
+                const std::int64_t delta = static_cast<std::int64_t>(val) -
+                                           static_cast<std::int64_t>(peer_settings_.initial_window_size);
                 peer_settings_.initial_window_size = val;
+                // RFC 9113 §6.9.2: adjust send_window of all existing streams.
+                for (auto& [sid, sb] : streams_) {
+                    (void)sid;
+                    const std::int64_t next = static_cast<std::int64_t>(sb.meta.send_window) + delta;
+                    if (next > 0x7FFFFFFFLL) {
+                        send_goaway(ErrorCode::FlowControlError);
+                        closed_ = true;
+                        return;
+                    }
+                    sb.meta.send_window = static_cast<std::int32_t>(next);
+                }
                 break;
+            }
             case 0x5:
                 if (val < 16384u || val > 16777215u) {
                     send_goaway(ErrorCode::ProtocolError);
@@ -188,6 +218,7 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
     auto& sb = it->second;
     sb.meta.id = hdr.stream_id;
     sb.meta.state = StreamState::Open;
+    if (inserted) sb.meta.send_window = static_cast<std::int32_t>(peer_settings_.initial_window_size);
     if (hdr.stream_id > last_stream_id_) last_stream_id_ = hdr.stream_id;
 
     HeaderList decoded;
@@ -220,6 +251,10 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
     }
 
     sb.headers_done = (hdr.flags & kFlagEndHeaders) != 0;
+    if (!sb.headers_done) {
+        expect_continuation_sid_ = hdr.stream_id;
+        return; // wait for CONTINUATION with END_HEADERS
+    }
     if (hdr.flags & kFlagEndStream) {
         sb.meta.state = StreamState::HalfClosedRemote;
         if (role_ == Role::Server && on_request_) {
@@ -366,15 +401,24 @@ bool Session::send_response(std::uint32_t stream_id, int status_code,
                                           ? peer_settings_.max_frame_size
                                           : kH2MaxFrameSize;
         std::size_t off = 0;
+        auto sit = streams_.find(stream_id);
+        std::int32_t stream_win = sit != streams_.end() ? sit->second.meta.send_window : conn_send_window_;
         while (off < body.size()) {
-            const std::size_t chunk = (body.size() - off) < max_frame ? (body.size() - off) : max_frame;
-            const bool is_last = (off + chunk == body.size());
+            std::size_t avail = body.size() - off;
+            if (avail > max_frame) avail = max_frame;
+            if (conn_send_window_ <= 0 || stream_win <= 0) return false;
+            if (avail > static_cast<std::size_t>(conn_send_window_)) avail = static_cast<std::size_t>(conn_send_window_);
+            if (avail > static_cast<std::size_t>(stream_win)) avail = static_cast<std::size_t>(stream_win);
+            const bool is_last = (off + avail == body.size());
             std::uint8_t hdr9[9];
-            write_frame_header(hdr9, {static_cast<std::uint32_t>(chunk), FrameType::Data,
+            write_frame_header(hdr9, {static_cast<std::uint32_t>(avail), FrameType::Data,
                                       is_last ? kFlagEndStream : kFlagNone, stream_id});
             append_out(hdr9, 9);
-            append_out(reinterpret_cast<const std::uint8_t*>(body.data() + off), chunk);
-            off += chunk;
+            append_out(reinterpret_cast<const std::uint8_t*>(body.data() + off), avail);
+            conn_send_window_ -= static_cast<std::int32_t>(avail);
+            stream_win -= static_cast<std::int32_t>(avail);
+            if (sit != streams_.end()) sit->second.meta.send_window = stream_win;
+            off += avail;
         }
     }
     return true;

@@ -20,18 +20,44 @@ ParsedUrl HttpClient::parse_url(std::string_view url) noexcept {
 
     const std::size_t slash = url.find('/');
     std::string_view authority = (slash == std::string_view::npos) ? url : url.substr(0, slash);
-    out.path = (slash == std::string_view::npos) ? "/" : std::string(url.substr(slash));
-
-    const std::size_t colon = authority.rfind(':');
-    if (colon != std::string_view::npos) {
-        out.host = std::string(authority.substr(0, colon));
-        std::string_view psv = authority.substr(colon + 1);
-        std::uint16_t p = 0;
-        const auto [ptr, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), p);
-        if (ec != std::errc{} || ptr != psv.data() + psv.size()) return {};
-        out.port = p;
+    if (slash == std::string_view::npos) {
+        // Handle authority-only query/fragment (e.g. "http://host?a=1").
+        const std::size_t qpos = authority.find_first_of("?#");
+        if (qpos != std::string_view::npos) {
+            out.path = std::string("/") + std::string(authority.substr(qpos));
+            authority = authority.substr(0, qpos);
+        } else {
+            out.path = "/";
+        }
     } else {
-        out.host = std::string(authority);
+        out.path = std::string(url.substr(slash));
+    }
+
+    if (!authority.empty() && authority.front() == '[') {
+        // IPv6 literal host: [::1] or [::1]:8080
+        const std::size_t rb = authority.find(']');
+        if (rb == std::string_view::npos) return {};
+        out.host = std::string(authority.substr(1, rb - 1));
+        if (rb + 1 < authority.size()) {
+            if (authority[rb + 1] != ':') return {};
+            std::string_view psv = authority.substr(rb + 2);
+            std::uint16_t p = 0;
+            const auto [ptr, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), p);
+            if (ec != std::errc{} || ptr != psv.data() + psv.size()) return {};
+            out.port = p;
+        }
+    } else {
+        const std::size_t colon = authority.rfind(':');
+        if (colon != std::string_view::npos) {
+            out.host = std::string(authority.substr(0, colon));
+            std::string_view psv = authority.substr(colon + 1);
+            std::uint16_t p = 0;
+            const auto [ptr, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), p);
+            if (ec != std::errc{} || ptr != psv.data() + psv.size()) return {};
+            out.port = p;
+        } else {
+            out.host = std::string(authority);
+        }
     }
 
     out.valid = !out.host.empty();
@@ -363,9 +389,11 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
         if (is_chunked) {
             const std::string_view csrc(c.recv_buf.data() + header_end_len,
                                         c.recv_buf.size() - header_end_len);
+            if (decoded.capacity() < csrc.size()) decoded.reserve(csrc.size() * 2);
             decoded.resize(csrc.size());
             std::size_t dlen = 0, dcons = 0;
-            const ParseResult cr = Http1Parser::decode_chunked(csrc, decoded.data(), decoded.size(), dlen, dcons);
+            const ParseResult cr = Http1Parser::decode_chunked(
+                csrc, decoded.data(), decoded.size(), dlen, dcons);
             if (cr == ParseResult::Complete) {
                 decoded.resize(dlen);
                 resp.body = std::move(decoded);

@@ -4,6 +4,7 @@
 #include "chttp/http/http_server.hpp"
 
 #include <bit>
+#include <cerrno>
 #include <cstring>
 
 #if defined(__AVX2__)
@@ -32,6 +33,14 @@
 namespace chttp {
 
 namespace {
+
+// 2-digit decimal LUT for ultra-fast Content-Length formatting (0..99).
+inline constexpr char kDigits2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
 
 void pin_current_thread_to_core(std::size_t worker_id) noexcept {
 #if defined(CHTTP_PLATFORM_LINUX)
@@ -356,7 +365,14 @@ HttpServer::Connection* HttpServer::setup_accepted(Worker* w, TcpSocket client, 
     add_relaxed(w->active_conns, 1);
     conn->sock   = std::move(client);
     conn->worker = w;
-    if (cfg_.busy_poll_us > 0) conn->sock.set_busy_poll(cfg_.busy_poll_us); // best-effort (EPERM ignored)
+    if (cfg_.busy_poll_us > 0) {
+        static std::atomic<bool> s_busy_poll_denied{false};
+        if (!s_busy_poll_denied.load(std::memory_order_relaxed)) {
+            if (!conn->sock.set_busy_poll(cfg_.busy_poll_us) && errno == EPERM) {
+                s_busy_poll_denied.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
     if (tls_enabled_) {
         conn->tls = new (std::nothrow) TlsSession(tls_ctx_);
         if (!conn->tls || !conn->tls->valid()) {
@@ -475,6 +491,22 @@ void HttpServer::maybe_resume_read(Connection* conn) noexcept {
                        conn->partial_rx->size());
         }
     }
+    // TLS may still hold already-decrypted bytes inside OpenSSL's internal buffer
+    // (or encrypted bytes fed while read_paused in io_uring) that will NOT trigger
+    // another readiness wakeup.
+    if (conn->tls != nullptr && !conn->read_paused && conn->state != ConnState::Closing) {
+        std::uint8_t plain[16384];
+        while (conn->state != ConnState::Closing && !conn->read_paused) {
+            std::size_t dn = 0;
+            TlsStatus st = conn->tls->read(plain, sizeof(plain), dn);
+            if (st == TlsStatus::Ok && dn > 0) {
+                process_read_data(conn, plain, dn);
+            } else {
+                drain_tls_tx(conn);
+                break;
+            }
+        }
+    }
     if (conn->read_paused || conn->state == ConnState::Closing) return; // re-paused while processing
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     if (conn->worker->uring_mode) {
@@ -589,12 +621,13 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
     if (len == 0) return true;
     Worker* w = conn->worker;
 
+    const std::size_t hard_cap = cfg_.max_pending_tx + cfg_.max_body_size + cfg_.max_header_size + 65536;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
     // Preserve strict TCP byte order: if an IORING_OP_SEND is already in flight
     // (or backpressure data is queued), append to pending_tx and drain on completion.
     if (w->uring_mode && conn->uring_send_pending) {
         if (!conn->pending_tx) conn->pending_tx = new (std::nothrow) std::string();
-        if (CHTTP_UNLIKELY(!conn->pending_tx)) {
+        if (CHTTP_UNLIKELY(!conn->pending_tx || queued_tx_bytes(conn) + len > hard_cap)) {
             conn->state = ConnState::Closing;
             return false;
         }
@@ -606,6 +639,10 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
 
     // If there is already queued backpressure data, append to pending_tx
     if (CHTTP_UNLIKELY(conn->pending_tx != nullptr && !conn->pending_tx->empty())) {
+        if (CHTTP_UNLIKELY(queued_tx_bytes(conn) + len > hard_cap)) {
+            conn->state = ConnState::Closing;
+            return false;
+        }
         conn->pending_tx->append(static_cast<const char*>(data), len);
         if (queued_tx_bytes(conn) > cfg_.max_pending_tx) {
             conn->read_paused = true;
@@ -696,7 +733,7 @@ void HttpServer::flush_pending(Connection* conn) noexcept {
         std::size_t nsent = 0;
         IoResult r = conn->sock.send_some(base + conn->tx_offset, total - conn->tx_offset, nsent);
         if (r == IoResult::Ok) {
-            conn->tx_offset += static_cast<std::uint32_t>(nsent);
+            conn->tx_offset += nsent;
             add_relaxed(w->total_bytes_out, nsent);
         } else if (r == IoResult::WouldBlock) {
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
@@ -813,9 +850,24 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         ParseResult pr = Http1Parser::parse_request(view, req, consumed);
 
         if (pr == ParseResult::Incomplete) {
+            // Single header-end scan (reused for both cap enforcement and incremental cache).
+            const char* he = simd::find_header_end(view.data(), view.size());
+            const bool headers_complete = (he != nullptr);
+
+            // Reject oversized bodies before sending 100 Continue.
+            if (CHTTP_UNLIKELY(req.content_length > cfg_.max_body_size)) {
+                char err_buf[256];
+                Http1Builder b(err_buf, sizeof(err_buf));
+                auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
+                if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                conn->state = ConnState::Closing;
+                return;
+            }
+
             // RFC 9110 §10.1.1: answer Expect: 100-continue as soon as the
             // header has been parsed so the client can send the body now.
-            if (!conn->expect_continue_sent) {
+            if (headers_complete && !conn->expect_continue_sent) {
                 const std::string_view exp = req.get_header("Expect");
                 if (!exp.empty() && simd::eq_icase(exp, "100-continue")) {
                     if (cork_pos > 0) {
@@ -828,13 +880,13 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 }
             }
             // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
-            const std::size_t cap = view.find("\r\n\r\n") == std::string_view::npos
-                                        ? cfg_.max_header_size
-                                        : (cfg_.max_body_size + cfg_.max_header_size);
+            const std::size_t cap = headers_complete
+                                        ? (cfg_.max_body_size + cfg_.max_header_size)
+                                        : cfg_.max_header_size;
             if (CHTTP_UNLIKELY(view.size() > cap)) {
                 char err_buf[256];
                 Http1Builder b(err_buf, sizeof(err_buf));
-                const int code = (cap == cfg_.max_header_size) ? 431 : 413;
+                const int code = headers_complete ? 413 : 431;
                 auto resp_sv = b.build_response(code, "text/plain",
                                                 code == 431 ? "Request Header Fields Too Large" : "Payload Too Large",
                                                 false);
@@ -850,13 +902,11 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
             if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
             // Cache complete-headers state so body drip doesn't reparse from 0.
-            if (!req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
-                if (const char* he = simd::find_header_end(view.data(), view.size())) {
-                    const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
-                    if (hend <= cfg_.max_header_size) {
-                        conn->hdr_end_cached = hend;
-                        conn->total_len_cached = hend + req.content_length;
-                    }
+            if (headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= cfg_.max_body_size) {
+                const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
+                if (hend <= cfg_.max_header_size) {
+                    conn->hdr_end_cached = hend;
+                    conn->total_len_cached = hend + req.content_length;
                 }
             }
             return;
@@ -1089,10 +1139,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
                         if (CHTTP_LIKELY(blen <= body_cap)) {
                             if (CHTTP_LIKELY(blen >= 10 && blen < 100)) {
-                                // Common small JSON payload (10..99 B): patch 2 digits in place, zero shift!
-                                const std::size_t q = blen / 10;
-                                len_dst[0] = static_cast<char>('0' + q);
-                                len_dst[1] = static_cast<char>('0' + (blen - q * 10));
+                                // Common small JSON payload (10..99 B): patch 2 digits in place, zero division!
+                                std::memcpy(len_dst, kDigits2 + blen * 2, 2);
                                 cork_pos += hdr_base + blen;
                                 built_fast = true;
                             } else if (blen < 10) {
@@ -1148,9 +1196,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                                 if (blen < 10) {
                                     *dst++ = static_cast<char>('0' + blen);
                                 } else {
-                                    const std::size_t q = blen / 10;
-                                    dst[0] = static_cast<char>('0' + q);
-                                    dst[1] = static_cast<char>('0' + (blen - q * 10));
+                                    std::memcpy(dst, kDigits2 + blen * 2, 2);
                                     dst += 2;
                                 }
                             } else {
@@ -1222,6 +1268,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
 
         offset += consumed;
+        conn->expect_continue_sent = false;
         add_relaxed(w->total_requests, 1);
 
         if (!req.keep_alive) {
@@ -1249,8 +1296,12 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 }
                 if (conn->state != ConnState::Closing) {
                     conn->read_paused = true;
-                    conn_want_write(conn);
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+                    if (w->uring_mode) conn_want_write(conn);
+                    else set_read_interest(conn, false);
+#else
                     set_read_interest(conn, false);
+#endif
                 }
                 return;
             }
@@ -1398,6 +1449,15 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
             }
         }
         offset += consumed;
+        if (CHTTP_UNLIKELY(conn->read_paused && offset < len)) {
+            if (!conn->partial_rx) {
+                conn->partial_rx = new (std::nothrow) std::string(
+                    reinterpret_cast<const char*>(data + offset), len - offset);
+            } else {
+                conn->partial_rx->erase(0, offset);
+            }
+            return;
+        }
     }
 
     if (CHTTP_UNLIKELY(conn->partial_rx != nullptr)) {
@@ -1608,9 +1668,8 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         return !c->uring_send_pending && (!c->pending_tx || c->pending_tx->empty());
     };
     auto drain_pending_accepts = [&]() noexcept {
-        while (!u.pending_accept_fds.empty() && w->conn_pool.available() > 0) {
-            const int fd = u.pending_accept_fds.back();
-            u.pending_accept_fds.pop_back();
+        while (u.pending_accept_head < u.pending_accept_fds.size() && w->conn_pool.available() > 0) {
+            const int fd = u.pending_accept_fds[u.pending_accept_head++];
             bool exhausted = false;
             Connection* conn = setup_accepted(w, TcpSocket(fd), exhausted);
             if (conn) {
@@ -1619,6 +1678,10 @@ void HttpServer::uring_loop(Worker* w) noexcept {
             } else if (exhausted) {
                 break; // unreachable given the available() pre-check (same thread); fd already closed
             }
+        }
+        if (u.pending_accept_head >= u.pending_accept_fds.size()) {
+            u.pending_accept_fds.clear();
+            u.pending_accept_head = 0;
         }
     };
     bool had_events = false;
@@ -1629,7 +1692,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         drain_wait_recv();
 
         struct io_uring_cqe* cqe = nullptr;
-        if (!had_events && ::io_uring_sq_ready(&ring) > 0) {
+        if ((!had_events || cfg_.epoll_spin_iters <= 0) && ::io_uring_sq_ready(&ring) > 0) {
             // Submit queued ops AND wait in one single io_uring_enter syscall.
             if (::io_uring_submit_and_wait(&ring, 1) < 0) continue;
             if (::io_uring_peek_cqe(&ring, &cqe) != 0) continue;
@@ -1657,9 +1720,13 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                 u.accept_pending = false;
                 if (res >= 0) {
                     if (w->conn_pool.available() == 0) {
-                        // Park the fd instead of dropping the queued connection;
-                        // drained at loop top once a slot frees.
-                        u.pending_accept_fds.push_back(res);
+                        // Park the fd (FIFO, bounded to max_conns) instead of dropping or exhausting RLIMIT_NOFILE.
+                        const std::size_t parked = u.pending_accept_fds.size() - u.pending_accept_head;
+                        if (parked < cfg_.max_conns) {
+                            u.pending_accept_fds.push_back(res);
+                        } else {
+                            ::close(res);
+                        }
                     } else {
                         bool exhausted = false;
                         Connection* conn = setup_accepted(w, TcpSocket(res), exhausted);
@@ -1778,7 +1845,21 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     std::uint8_t* data = u.slices +
                         static_cast<std::size_t>(conn->uring_slice) * UringState::kSliceSize;
                     bool closing = false;
-                    if (conn->tls != nullptr) {
+                    if (CHTTP_UNLIKELY(conn->read_paused)) {
+                        // Recv was already in flight when backpressure engaged: stash bytes without processing.
+                        if (conn->tls != nullptr) {
+                            conn->tls->feed_encrypted(data, static_cast<std::size_t>(res));
+                        } else {
+                            if (!conn->partial_rx) conn->partial_rx = new (std::nothrow) std::string();
+                            if (!conn->partial_rx ||
+                                conn->partial_rx->size() + static_cast<std::size_t>(res) >
+                                    cfg_.max_body_size + cfg_.max_header_size) {
+                                closing = true;
+                            } else {
+                                conn->partial_rx->append(reinterpret_cast<const char*>(data), static_cast<std::size_t>(res));
+                            }
+                        }
+                    } else if (conn->tls != nullptr) {
                         closing = feed_tls(conn, data, static_cast<std::size_t>(res));
                     } else {
                         process_read_data(conn, data, static_cast<std::size_t>(res));
@@ -1788,6 +1869,8 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                         conn->state = ConnState::Closing;
                         if (can_close_now(conn)) close_conn(conn);
                         else if (!conn->uring_send_pending) conn_want_write(conn);
+                    } else if (conn->read_paused) {
+                        // Do not re-arm recv until maybe_resume_read() drains pending_tx.
                     } else if (u.wait_head < u.wait_recv.size()) {
                         // Fair FIFO: do not starve queued connections behind active ones.
                         enqueue_wait_recv(conn);
@@ -1826,8 +1909,11 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         w->loop.timers().tick(w->now_ms);
     }
 
-    for (int fd : u.pending_accept_fds) ::close(fd);
+    for (std::size_t i = u.pending_accept_head; i < u.pending_accept_fds.size(); ++i) {
+        ::close(u.pending_accept_fds[i]);
+    }
     u.pending_accept_fds.clear();
+    u.pending_accept_head = 0;
     ::io_uring_queue_exit(&ring);
     u.initialized = false;
     w->uring_mode = false;

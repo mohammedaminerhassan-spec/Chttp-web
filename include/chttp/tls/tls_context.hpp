@@ -85,6 +85,9 @@ public:
     // Write plaintext application data (produces encrypted bytes in out BIO)
     TlsStatus write(const std::uint8_t* src, std::size_t len, std::size_t& out_written) noexcept;
 
+    // Bytes already decrypted inside OpenSSL's internal SSL buffer (non-zero => readable without recv).
+    [[nodiscard]] std::size_t pending_decrypted() const noexcept;
+
     void shutdown() noexcept;
 
 private:

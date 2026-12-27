@@ -96,7 +96,8 @@ std::size_t write_headers_frame(std::uint8_t* dst, std::size_t cap, std::uint32_
 class HpackCodec {
 public:
     explicit HpackCodec(std::size_t max_table_bytes = kH2HeaderTableSize) noexcept
-        : max_table_bytes_(max_table_bytes) {}
+        : max_table_bytes_(max_table_bytes)
+        , max_table_limit_(max_table_bytes) {}
 
     // Encode headers as HPACK literal/indexed block into dst
     [[nodiscard]] std::size_t encode(const Header* headers, std::size_t count,
@@ -109,6 +110,8 @@ public:
     [[nodiscard]] std::size_t dynamic_table_bytes() const noexcept { return dynamic_bytes_; }
     [[nodiscard]] std::size_t dynamic_table_count() const noexcept { return dynamic_table_.size(); }
     void set_max_table_bytes(std::size_t bytes) noexcept;
+    void set_max_table_limit(std::size_t limit) noexcept;
+    void set_max_header_list_size(std::size_t bytes) noexcept { max_header_list_size_ = bytes; }
 
 private:
     struct DynEntry {
@@ -122,7 +125,9 @@ private:
     [[nodiscard]] int find_static_name(std::string_view name) const noexcept;
 
     std::size_t           max_table_bytes_;
-    std::size_t           dynamic_bytes_ = 0;
+    std::size_t           max_table_limit_;
+    std::size_t           max_header_list_size_ = 16384;
+    std::size_t           dynamic_bytes_        = 0;
     std::deque<DynEntry>  dynamic_table_;
 };
 

@@ -60,7 +60,7 @@ target_include_directories(chttp_yyjson PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/yyjson"
 )
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp_yyjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS} $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
+    target_compile_options(chttp_yyjson PRIVATE -O3 ${CHTTP_ARCH_FLAGS_RELEASE} $<$<CONFIG:Release>:-ffunction-sections -fdata-sections>)
 endif()
 
 # ============================================================================
@@ -87,8 +87,7 @@ target_include_directories(chttp PUBLIC
 # LTO in Release: cross-TU inlining (parser/router/builder) for consumers that
 # link chttp. The arena bench CMake also passes -flto (duplicates are harmless).
 if(CHTTP_ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp PUBLIC $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
-    target_link_options(chttp PUBLIC $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
+    target_compile_options(chttp PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     target_compile_options(chttp_simdjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(chttp_yyjson PRIVATE $<$<CONFIG:Release>:${CHTTP_LTO_FLAG}>)
@@ -107,7 +106,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(chttp PUBLIC
+    target_compile_options(chttp PRIVATE
         -Wall -Wextra -Wpedantic
         $<$<CONFIG:Release>:-O3 -fno-rtti -ffunction-sections -fdata-sections>
     )
@@ -124,14 +123,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             )
         endif()
     endif()
-    if(NOT APPLE AND NOT WIN32)
-        target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,--gc-sections>)
-        if(CHTTP_MINIMAL_RAM)
-            target_link_options(chttp PUBLIC $<$<CONFIG:Release>:-Wl,-s>)
-        endif()
-    endif()
     if(CHTTP_NATIVE_ARCH)
-        target_compile_options(chttp PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
+        target_compile_options(chttp PRIVATE ${CHTTP_ARCH_FLAGS_RELEASE})
     endif()
 endif()
 

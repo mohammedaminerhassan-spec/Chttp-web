@@ -26,8 +26,7 @@ CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
 // field values must not contain raw CR/LF; CR is impossible here because the
 // value ends at the first CR, but a bare LF/NUL before it is not).
 CHTTP_FORCE_INLINE bool has_forbidden_value_char(std::string_view v) noexcept {
-    return simd::find_byte(v.data(), v.size(), '\n') != nullptr ||
-           simd::find_byte(v.data(), v.size(), '\0') != nullptr;
+    return simd::has_either_byte(v.data(), v.size(), '\n', '\0');
 }
 
 CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noexcept {

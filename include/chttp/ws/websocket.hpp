@@ -143,27 +143,40 @@ public:
         if (it == topics_.end() || it->second.empty()) return 0;
 
         const std::size_t need = payload.size() + 14;
-        if (scratch_.size() < need) scratch_.resize(need);
-        const std::size_t flen = encode_frame(scratch_.data(), scratch_.size(),
+        const bool nested = publishing_;
+
+        // Re-entrancy guard: nested publish() must NEVER overwrite/reallocate
+        // the outer call's scratch_ or snap_buf_.
+        std::vector<std::uint8_t> nested_scratch;
+        std::vector<std::uint8_t>& enc_buf = nested ? nested_scratch : scratch_;
+        if (enc_buf.size() < need) enc_buf.resize(need);
+        const std::size_t flen = encode_frame(enc_buf.data(), enc_buf.size(),
                                               opcode, payload.data(), payload.size(), true, false);
         if (flen == 0) return 0;
 
-        // Re-entrancy guard: copy current subscriber list when already publishing.
-        std::vector<Subscriber> snap = it->second;
-        const bool prev_pub = publishing_;
+        std::vector<Subscriber> nested_snap;
+        std::vector<Subscriber>& snap = nested ? nested_snap : snap_buf_;
+        snap.assign(it->second.begin(), it->second.end());
+        const std::size_t notified = snap.size();
+
         publishing_ = true;
         for (const auto& s : snap) {
-            s.send(s.conn, scratch_.data(), flen);
+            s.send(s.conn, enc_buf.data(), flen);
         }
-        publishing_ = prev_pub;
-        if (!publishing_) {
+        publishing_ = nested;
+
+        if (!nested) {
+            snap.clear();
+            if (CHTTP_UNLIKELY(snap.capacity() > 4096)) {
+                std::vector<Subscriber>{}.swap(snap);
+            }
             auto cur = topics_.find(topic);
             if (cur != topics_.end() && cur->second.empty()) topics_.erase(cur);
+            if (CHTTP_UNLIKELY(scratch_.capacity() > 65536 && need <= 16384)) {
+                std::vector<std::uint8_t>{}.swap(scratch_);
+            }
         }
-        if (CHTTP_UNLIKELY(scratch_.capacity() > 65536 && need <= 16384)) {
-            std::vector<std::uint8_t>{}.swap(scratch_);
-        }
-        return snap.size();
+        return notified;
     }
 
     [[nodiscard]] std::size_t subscriber_count(std::string_view topic) const noexcept {
@@ -188,6 +201,7 @@ private:
 
     std::unordered_map<std::string, std::vector<Subscriber>, SvHash, SvEq> topics_;
     std::vector<std::uint8_t> scratch_;
+    std::vector<Subscriber>   snap_buf_;
     bool                      publishing_ = false;
 };
 

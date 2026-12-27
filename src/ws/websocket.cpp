@@ -129,39 +129,54 @@ void sha1(const std::uint8_t* data, std::size_t len, std::uint8_t digest[20]) no
     put32(digest + 16, h4);
 }
 
-std::string base64_encode(const std::uint8_t* src, std::size_t len) noexcept {
+void base64_encode_20(const std::uint8_t src[20], char out[28]) noexcept {
     static constexpr char kTable[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((len + 2) / 3) * 4);
-    for (std::size_t i = 0; i < len; i += 3) {
-        const std::uint32_t a = src[i];
-        const std::uint32_t b = (i + 1 < len) ? src[i + 1] : 0;
-        const std::uint32_t c = (i + 2 < len) ? src[i + 2] : 0;
-        const std::uint32_t n = (a << 16) | (b << 8) | c;
-        out.push_back(kTable[(n >> 18) & 0x3F]);
-        out.push_back(kTable[(n >> 12) & 0x3F]);
-        out.push_back((i + 1 < len) ? kTable[(n >> 6) & 0x3F] : '=');
-        out.push_back((i + 2 < len) ? kTable[n & 0x3F] : '=');
+    std::size_t o = 0;
+    for (std::size_t i = 0; i < 18; i += 3) {
+        const std::uint32_t n = (static_cast<std::uint32_t>(src[i]) << 16) |
+                                (static_cast<std::uint32_t>(src[i + 1]) << 8) |
+                                 static_cast<std::uint32_t>(src[i + 2]);
+        out[o++] = kTable[(n >> 18) & 0x3F];
+        out[o++] = kTable[(n >> 12) & 0x3F];
+        out[o++] = kTable[(n >> 6) & 0x3F];
+        out[o++] = kTable[n & 0x3F];
     }
-    return out;
+    const std::uint32_t last = (static_cast<std::uint32_t>(src[18]) << 16) |
+                               (static_cast<std::uint32_t>(src[19]) << 8);
+    out[o++] = kTable[(last >> 18) & 0x3F];
+    out[o++] = kTable[(last >> 12) & 0x3F];
+    out[o++] = kTable[(last >> 6) & 0x3F];
+    out[o++] = '=';
+}
+
+void compute_accept_key_buf(std::string_view sec_websocket_key, char out[28]) noexcept {
+    std::uint8_t digest[20]{};
+    if (CHTTP_LIKELY(sec_websocket_key.size() <= 128)) {
+        char combined[128 + kWsMagicGuid.size()];
+        std::memcpy(combined, sec_websocket_key.data(), sec_websocket_key.size());
+        std::memcpy(combined + sec_websocket_key.size(), kWsMagicGuid.data(), kWsMagicGuid.size());
+        sha1(reinterpret_cast<const std::uint8_t*>(combined),
+             sec_websocket_key.size() + kWsMagicGuid.size(), digest);
+    } else {
+        std::string combined;
+        combined.reserve(sec_websocket_key.size() + kWsMagicGuid.size());
+        combined.append(sec_websocket_key);
+        combined.append(kWsMagicGuid);
+        sha1(reinterpret_cast<const std::uint8_t*>(combined.data()), combined.size(), digest);
+    }
+    base64_encode_20(digest, out);
 }
 
 } // namespace
 
 std::string compute_accept_key(std::string_view sec_websocket_key) noexcept {
-    std::string combined;
-    combined.reserve(sec_websocket_key.size() + kWsMagicGuid.size());
-    combined.append(sec_websocket_key);
-    combined.append(kWsMagicGuid);
-
-    std::uint8_t digest[20]{};
-    sha1(reinterpret_cast<const std::uint8_t*>(combined.data()), combined.size(), digest);
-    return base64_encode(digest, sizeof(digest));
+    char accept[28];
+    compute_accept_key_buf(sec_websocket_key, accept);
+    return std::string(accept, sizeof(accept));
 }
 
 std::size_t build_handshake_response(std::string_view sec_websocket_key, char* dst, std::size_t cap) noexcept {
-    const std::string accept = compute_accept_key(sec_websocket_key);
     static constexpr std::string_view kPrefix =
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
@@ -169,12 +184,15 @@ std::size_t build_handshake_response(std::string_view sec_websocket_key, char* d
         "Sec-WebSocket-Accept: ";
     static constexpr std::string_view kSuffix = "\r\n\r\n";
 
-    const std::size_t total = kPrefix.size() + accept.size() + kSuffix.size();
+    constexpr std::size_t kAcceptLen = 28;
+    const std::size_t total = kPrefix.size() + kAcceptLen + kSuffix.size();
     if (total > cap) return 0;
 
+    char accept[kAcceptLen];
+    compute_accept_key_buf(sec_websocket_key, accept);
     std::memcpy(dst, kPrefix.data(), kPrefix.size());
-    std::memcpy(dst + kPrefix.size(), accept.data(), accept.size());
-    std::memcpy(dst + kPrefix.size() + accept.size(), kSuffix.data(), kSuffix.size());
+    std::memcpy(dst + kPrefix.size(), accept, kAcceptLen);
+    std::memcpy(dst + kPrefix.size() + kAcceptLen, kSuffix.data(), kSuffix.size());
     return total;
 }
 

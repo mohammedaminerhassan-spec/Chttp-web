@@ -48,7 +48,7 @@ struct ServerConfig {
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
     int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
-    int           busy_poll_us     = 50;             // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only)
+    int           busy_poll_us     = 0;              // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only, needs CAP_NET_ADMIN)
 };
 
 struct ServerStats {
@@ -124,7 +124,7 @@ private:
         std::size_t            hdr_end_cached = 0; // incremental parse: header block end in partial_rx (0 = none)
         std::size_t            total_len_cached = 0; // expected full request length when hdr_end_cached set
         TcpSocket              sock;
-        std::uint32_t          tx_offset      = 0;
+        std::size_t            tx_offset      = 0;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         std::int32_t           uring_slice    = -1; // slice index into the worker slab while a recv SQE is in flight
         std::uint32_t          uring_ops      = 0;  // outstanding SQEs (recv + poll) referencing this conn
@@ -154,13 +154,14 @@ private:
 
     // Uninitialized aligned buffer: pages stay untouched (0 RSS) until the
     // first recv/send — std::vector<T>(n) would memset every page at startup.
+    // Optional trailing `slack` bytes stay writable past size() (e.g. SIMDJSON_PADDING).
     template <typename T>
     struct RawBuf {
         T*          data_ = nullptr;
         std::size_t size_ = 0;
         RawBuf() noexcept = default;
-        explicit RawBuf(std::size_t n) noexcept
-            : data_(static_cast<T*>(aligned_alloc_bytes(n * sizeof(T), kCacheLineSize))), size_(n) {}
+        explicit RawBuf(std::size_t n, std::size_t slack = 0) noexcept
+            : data_(static_cast<T*>(aligned_alloc_bytes((n + slack) * sizeof(T), kCacheLineSize))), size_(n) {}
         ~RawBuf() noexcept { aligned_free_bytes(data_); }
         RawBuf(const RawBuf&) = delete;
         RawBuf& operator=(const RawBuf&) = delete;
@@ -203,7 +204,8 @@ private:
         struct __kernel_timespec timeout_ts{0, 50 * 1000 * 1000}; // 50 ms tick wakeup
         std::vector<Connection*> wait_recv; // FIFO queue of conns waiting for a free slice
         std::size_t              wait_head = 0;
-        std::vector<int>         pending_accept_fds; // accepted fds parked while conn pool was full
+        std::vector<int>         pending_accept_fds; // accepted fds parked while conn pool was full (FIFO)
+        std::size_t              pending_accept_head = 0;
 
         ~UringState() noexcept {
             if (initialized) {
@@ -283,7 +285,7 @@ private:
             , id(worker_id)
             , loop(cfg.max_conns + 16)
             , conn_pool(cfg.max_conns)
-            , recv_buf(cfg.recv_buf_size)
+            , recv_buf(cfg.recv_buf_size, 64) // +64 B slack for zero-copy simdjson parse_padded()
             , send_buf(cfg.send_buf_size)
             , arena(cfg.arena_size) {
             loop.set_spin_iters(cfg.epoll_spin_iters);

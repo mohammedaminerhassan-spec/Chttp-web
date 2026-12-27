@@ -235,7 +235,7 @@ const HuffTree& huff_tree() noexcept {
     return kTree;
 }
 
-bool huff_decode(const std::uint8_t* src, std::size_t len, std::string& out) noexcept {
+bool huff_decode(const std::uint8_t* src, std::size_t len, std::string& out, std::size_t max_out_len) noexcept {
     const HuffTree& tree = huff_tree();
     int cur = 0;
     int depth = 0;
@@ -254,6 +254,7 @@ bool huff_decode(const std::uint8_t* src, std::size_t len, std::string& out) noe
             ++depth;
             if (!bit) all_ones = false;
             if (tree.nodes[cur].sym >= 0) {
+                if (out.size() >= max_out_len) return false;
                 out.push_back(static_cast<char>(tree.nodes[cur].sym));
                 cur = 0;
                 depth = 0;
@@ -370,6 +371,11 @@ void HpackCodec::set_max_table_bytes(std::size_t bytes) noexcept {
     }
 }
 
+void HpackCodec::set_max_table_limit(std::size_t limit) noexcept {
+    max_table_limit_ = limit;
+    if (max_table_bytes_ > max_table_limit_) set_max_table_bytes(max_table_limit_);
+}
+
 void HpackCodec::add_dynamic(std::string_view name, std::string_view value) noexcept {
     std::string name_copy(name);
     std::string val_copy(value);
@@ -467,13 +473,15 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
         const bool huffman = (src[pos] & 0x80) != 0;
         std::size_t slen = 0;
         if (!decode_int(src, len, pos, 7, slen)) return false;
-        if (pos + slen > len) return false;
+        if (slen > len - pos) return false;
+        if (scratch_out.size() > max_header_list_size_) return false;
         out_off = scratch_out.size();
         if (!huffman) {
+            if (slen > max_header_list_size_ - scratch_out.size()) return false;
             scratch_out.append(reinterpret_cast<const char*>(src + pos), slen);
             out_len = slen;
         } else {
-            if (!huff_decode(src + pos, slen, scratch_out)) return false;
+            if (!huff_decode(src + pos, slen, scratch_out, max_header_list_size_)) return false;
             out_len = scratch_out.size() - out_off;
         }
         out = std::string_view(scratch_out.data() + out_off, out_len);
@@ -551,9 +559,10 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             if (name_stash) fixes[fix_count++] = {hidx, true, noff, nlen};
             fixes[fix_count++] = {hidx, false, voff, vlen};
         } else if ((b & 0xE0) == 0x20) {
-            // Dynamic Table Size Update
+            // Dynamic Table Size Update (RFC 7541 §6.3: MUST NOT exceed peer-advertised limit)
             std::size_t new_size = 0;
             if (!decode_int(src, len, pos, 5, new_size)) return false;
+            if (new_size > max_table_limit_) return false;
             set_max_table_bytes(new_size);
         } else {
             // Literal Header Field without Indexing / Never Indexed

@@ -15,6 +15,15 @@
 
 namespace chttp::json {
 
+static_assert(simdjson::SIMDJSON_PADDING <= 64, "Worker::recv_buf slack assumes SIMDJSON_PADDING <= 64");
+
+inline constexpr char kDigits2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 // ============================================================================
 // High-Performance JSON Parser (Powered by simdjson On-Demand API)
 // ----------------------------------------------------------------------------
@@ -154,9 +163,8 @@ public:
             if (v < 10) {
                 dst_[pos_++] = static_cast<char>('0' + v);
             } else {
-                const std::int64_t q = v / 10;
-                dst_[pos_++] = static_cast<char>('0' + q);
-                dst_[pos_++] = static_cast<char>('0' + (v - q * 10));
+                std::memcpy(dst_ + pos_, kDigits2 + static_cast<std::size_t>(v) * 2, 2);
+                pos_ += 2;
             }
             comma_ = true;
             return;
@@ -175,9 +183,8 @@ public:
             if (v < 10) {
                 dst_[pos_++] = static_cast<char>('0' + v);
             } else {
-                const std::uint64_t q = v / 10;
-                dst_[pos_++] = static_cast<char>('0' + q);
-                dst_[pos_++] = static_cast<char>('0' + (v - q * 10));
+                std::memcpy(dst_ + pos_, kDigits2 + static_cast<std::size_t>(v) * 2, 2);
+                pos_ += 2;
             }
             comma_ = true;
             return;

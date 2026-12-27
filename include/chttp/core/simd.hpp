@@ -71,6 +71,60 @@ namespace chttp::simd {
     return nullptr;
 }
 
+// Single-pass search for either of two bytes (e.g. '\n' or '\0' in HTTP header values).
+[[nodiscard]] CHTTP_FORCE_INLINE bool has_either_byte(const char* ptr, std::size_t len, char a, char b) noexcept {
+    std::size_t i = 0;
+#if defined(__AVX2__)
+    if (CHTTP_LIKELY(len >= 32)) {
+        const __m256i na = _mm256_set1_epi8(a);
+        const __m256i nb = _mm256_set1_epi8(b);
+        while (i + 32 <= len) {
+            const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + i));
+            const __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, na),
+                                               _mm256_cmpeq_epi8(chunk, nb));
+            if (_mm256_movemask_epi8(eq) != 0) return true;
+            i += 32;
+        }
+    }
+#elif defined(__SSE2__) || defined(_M_X64)
+    if (CHTTP_LIKELY(len >= 16)) {
+        const __m128i na = _mm_set1_epi8(a);
+        const __m128i nb = _mm_set1_epi8(b);
+        while (i + 16 <= len) {
+            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
+            const __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(chunk, na),
+                                            _mm_cmpeq_epi8(chunk, nb));
+            if (_mm_movemask_epi8(eq) != 0) return true;
+            i += 16;
+        }
+    }
+#endif
+    const std::uint64_t ones  = 0x0101010101010101ULL;
+    const std::uint64_t highs = 0x8080808080808080ULL;
+    const std::uint64_t ba = ones * static_cast<std::uint64_t>(static_cast<unsigned char>(a));
+    const std::uint64_t bb = ones * static_cast<std::uint64_t>(static_cast<unsigned char>(b));
+    while (i + 8 <= len) {
+        std::uint64_t v = 0;
+        std::memcpy(&v, ptr + i, 8);
+        const std::uint64_t xa = v ^ ba;
+        const std::uint64_t xb = v ^ bb;
+        const std::uint64_t hits = ((xa - ones) & ~xa & highs) |
+                                   ((xb - ones) & ~xb & highs);
+        if (hits != 0) {
+            // Verify within this word to avoid SWAR borrow false positives.
+            for (std::size_t j = 0; j < 8; ++j) {
+                const char c = ptr[i + j];
+                if (c == a || c == b) return true;
+            }
+        }
+        i += 8;
+    }
+    for (; i < len; ++i) {
+        if (ptr[i] == a || ptr[i] == b) return true;
+    }
+    return false;
+}
+
 // ============================================================================
 // Fast SIMD HTTP Header End Search ("\r\n\r\n")
 // ============================================================================
