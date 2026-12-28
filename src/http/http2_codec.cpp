@@ -489,11 +489,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
         len > ((std::numeric_limits<std::size_t>::max)() - 16) / 2
             ? scratch_limit
             : std::min(scratch_limit, len * 2 + 16);
-    try {
-        scratch_out.reserve(reserve_hint);
-    } catch (...) {
-        return false;
-    }
+    scratch_out.reserve(reserve_hint);
     std::size_t pos = 0;
 
     struct DynFix {
