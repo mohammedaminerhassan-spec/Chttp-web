@@ -1,5 +1,6 @@
 #include "chttp/http/http_client.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstring>
 
@@ -412,10 +413,24 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
         if (!headers_done) continue;
         if (has_cl) {
             const auto received = c.recv_buf.size() - header_end_len;
-            if (received < content_length) continue;
-            resp.body.assign(c.recv_buf, header_end_len, content_length);
+            if (received >= content_length) {
+                resp.body.assign(c.recv_buf, header_end_len, content_length);
+            } else {
+                // Keep large bodies out of the pooled connection buffer. Bound
+                // the initial allocation even for an untrusted Content-Length.
+                constexpr std::size_t kInitialReserveLimit = 256 * 1024;
+                decoded.reserve(std::min(content_length, kInitialReserveLimit));
+                decoded.append(c.recv_buf, header_end_len, received);
+                while (decoded.size() < content_length) {
+                    std::size_t n = 0;
+                    const auto cap = std::min(sizeof(tmp), content_length - decoded.size());
+                    if (recv_bytes(c, tmp, cap, n) != IoResult::Ok || n == 0) return att;
+                    decoded.append(reinterpret_cast<const char*>(tmp), n);
+                }
+                resp.body = std::move(decoded);
+            }
             resp.ok = true;
-            att.reusable = resp_keep_alive && received == content_length;
+            att.reusable = resp_keep_alive && received <= content_length;
             return att;
         }
         // Without either framing field, the response ends at EOF.
