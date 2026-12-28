@@ -145,9 +145,7 @@ public:
 
     ~SmallVector() noexcept {
         clear();
-        if (is_heap()) {
-            ::operator delete(data_, std::align_val_t{alignof(T)});
-        }
+        if (is_heap()) deallocate(data_);
     }
 
     SmallVector(const SmallVector&) = delete;
@@ -222,7 +220,7 @@ private:
 
     CHTTP_NOINLINE void grow(std::size_t new_cap) noexcept {
         if (new_cap > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) std::terminate();
-        auto* next = static_cast<T*>(::operator new(sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
+        T* next = allocate(new_cap);
         if constexpr (std::is_trivially_copyable_v<T>) {
             if (size_ > 0) std::memcpy(next, data_, sizeof(T) * size_);
         } else {
@@ -231,7 +229,7 @@ private:
                 data_[i].~T();
             }
         }
-        if (is_heap()) ::operator delete(data_, std::align_val_t{alignof(T)});
+        if (is_heap()) deallocate(data_);
         data_ = next;
         cap_ = new_cap;
     }
@@ -239,6 +237,24 @@ private:
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t next_capacity() const noexcept {
         if (cap_ > (std::numeric_limits<std::size_t>::max)() / 2) std::terminate();
         return cap_ * 2;
+    }
+
+    [[nodiscard]] static T* allocate(std::size_t count) {
+        if (count > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) std::terminate();
+        const std::size_t bytes = sizeof(T) * count;
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            return static_cast<T*>(::operator new(bytes, std::align_val_t{alignof(T)}));
+        } else {
+            return static_cast<T*>(::operator new(bytes));
+        }
+    }
+
+    static void deallocate(T* ptr) noexcept {
+        if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        } else {
+            ::operator delete(ptr);
+        }
     }
 
     T*                      data_;
