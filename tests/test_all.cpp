@@ -37,6 +37,17 @@ static void test_arena_and_pool() {
     CHECK(align_up(9, 3) == 0);
     CHECK(align_up((std::numeric_limits<std::size_t>::max)() - 3, 8) == 0);
     CHECK(aligned_alloc_bytes(32, 3) == nullptr);
+
+    SlabPool small_slab(32, 4, 64);
+    CHECK(small_slab.capacity() == 4);
+    void* slab_block = small_slab.alloc();
+    CHECK(slab_block != nullptr && small_slab.active() == 1);
+    small_slab.free(slab_block);
+    CHECK(small_slab.active() == 0);
+    SlabPool invalid_slab(32, 4, 3);
+    CHECK(invalid_slab.capacity() == 0 && invalid_slab.alloc() == nullptr);
+    SlabPool overflow_slab((std::numeric_limits<std::size_t>::max)() / 2, 3, 64);
+    CHECK(overflow_slab.capacity() == 0 && overflow_slab.alloc() == nullptr);
         char* tmp = arena.alloc_chars(200);
         CHECK(tmp != nullptr);
         CHECK(arena.used() > 192);
@@ -144,6 +155,11 @@ static void test_http1_parser_and_builder() {
         HttpRequest breq;
         std::size_t bc = 0;
         CHECK(Http1Parser::parse_request(bad_lf, breq, bc) == ParseResult::Error);
+        const std::string bad_ctl = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a\\vb\r\n\r\n";
+        CHECK(Http1Parser::parse_request(bad_ctl, breq, bc) == ParseResult::Error);
+        const std::string duplicate_host =
+            "GET / HTTP/1.1\r\nHost: one\r\nHost: two\r\n\r\n";
+        CHECK(Http1Parser::parse_request(duplicate_host, breq, bc) == ParseResult::Error);
         std::string bad_nul = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a";
         bad_nul.push_back('\0');
         bad_nul += "b\r\n\r\n";
