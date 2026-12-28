@@ -548,21 +548,25 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
     sb->body.append(reinterpret_cast<const char*>(data), dlen);
 
     // Coalesced WINDOW_UPDATE: refill only once the window drops below half.
-    const std::int64_t init_win = static_cast<std::int64_t>(local_settings_.initial_window_size);
-    auto refill = [this, init_win](std::int32_t& win, std::uint32_t sid) noexcept {
-        if (win >= 0 && static_cast<std::int64_t>(win) < init_win / 2) {
-            const std::int64_t inc = init_win - static_cast<std::int64_t>(win);
-            if (inc > 0) {
+    auto refill = [this](std::int32_t& win, std::uint32_t sid, std::int64_t target) noexcept {
+        std::int64_t threshold = target / 2;
+        if (target > 0 && threshold == 0) threshold = 1;
+        if (target > 0 && win >= 0 && static_cast<std::int64_t>(win) < threshold) {
+            const std::int64_t inc = target - static_cast<std::int64_t>(win);
+            if (inc > 0 && inc <= 0x7FFFFFFFLL) {
                 std::uint8_t wu[13];
                 if (write_window_update(wu, sizeof(wu), sid, static_cast<std::uint32_t>(inc)) == 13) {
                     append_out(wu, 13);
                 }
-                win = static_cast<std::int32_t>(init_win);
+                win = static_cast<std::int32_t>(target);
             }
         }
     };
-    refill(conn_recv_window_, 0);
-    refill(sb->meta.recv_window, hdr.stream_id);
+    // Connection-level window is fixed at 65,535 initially, independently of
+    // the SETTINGS_INITIAL_WINDOW_SIZE value applied to individual streams.
+    refill(conn_recv_window_, 0, 65535);
+    refill(sb->meta.recv_window, hdr.stream_id,
+           static_cast<std::int64_t>(local_settings_.initial_window_size));
 
     if (hdr.flags & kFlagEndStream) {
         sb->meta.state = StreamState::HalfClosedRemote;
