@@ -16,6 +16,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <csignal>
 #include <fcntl.h>
 #include <netdb.h>
@@ -277,12 +278,16 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
     const int cr = ::connect(sock.native_handle(), reinterpret_cast<sockaddr*>(&addr), addrlen);
     if (cr != 0) {
         const int err = errno;
-        if (err != EAGAIN && err != EWOULDBLOCK && err != EINPROGRESS) return {};
-        if (timeout_ms > 0) {
+        if (err != EAGAIN && err != EWOULDBLOCK && err != EINPROGRESS && err != EINTR) return {};
+        // A blocking caller must not receive a socket whose connect is pending.
+        if (!nonblocking || timeout_ms > 0) {
             struct pollfd pfd{};
             pfd.fd = sock.native_handle();
             pfd.events = POLLOUT;
-            const int pr = ::poll(&pfd, 1, static_cast<int>(timeout_ms));
+            const int timeout = timeout_ms == 0 ? -1 :
+                (timeout_ms > static_cast<std::uint32_t>(INT_MAX) ? INT_MAX : static_cast<int>(timeout_ms));
+            int pr;
+            do { pr = ::poll(&pfd, 1, timeout); } while (pr < 0 && errno == EINTR);
             if (pr <= 0) return {};
             int so_err = 0;
             socklen_t sl = sizeof(so_err);
@@ -291,7 +296,7 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
         }
     }
 
-    if (!nonblocking) sock.set_nonblocking(false);
+    if (!nonblocking && !sock.set_nonblocking(false)) return {};
     return sock;
 }
 
