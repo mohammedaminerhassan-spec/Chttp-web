@@ -27,9 +27,16 @@ CHTTP_FORCE_INLINE std::string_view trim_ows(std::string_view sv) noexcept {
 
 CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noexcept {
     for (unsigned char c : name) {
-        const bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-        const bool digit = c >= '0' && c <= '9';
-        const bool punctuation = c == '!' || c == '#' || c == '
+        const bool alpha = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A);
+        const bool digit = c >= 0x30 && c <= 0x39;
+        // RFC 9110 tchar punctuation: ! # $ % & ' * + - . ^ _ ` | ~
+        const bool punctuation = c == 0x21 || c == 0x23 || c == 0x24 || c == 0x25 ||
+            c == 0x26 || c == 0x27 || c == 0x2A || c == 0x2B || c == 0x2D ||
+            c == 0x2E || c == 0x5E || c == 0x5F || c == 0x60 || c == 0x7C || c == 0x7E;
+        if (!alpha && !digit && !punctuation) return true;
+    }
+    return false;
+}
 
 CHTTP_FORCE_INLINE bool valid_request_line(std::string_view line) noexcept {
     for (unsigned char c : line) {
@@ -898,13 +905,6 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
 }
 
 } // namespace chttp
- || c == '%' ||
-            c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' ||
-            c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~';
-        if (!alpha && !digit && !punctuation) return true;
-    }
-    return false;
-}
 
 CHTTP_FORCE_INLINE bool valid_request_line(std::string_view line) noexcept {
     for (unsigned char c : line) {
