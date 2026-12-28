@@ -8,13 +8,35 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cpuid.h>
 #include <cstring>
 #include <immintrin.h>
 
 namespace chttp::simd {
 
 bool cpu_has_avx512() noexcept {
-    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+    // Zig's static musl runtime does not provide the __cpu_model object
+    // used by __builtin_cpu_supports. Check CPU and OS support once at startup.
+    unsigned eax, ebx, ecx, edx;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return false;
+    constexpr unsigned avx_os = (1u << 28) | (1u << 27); // AVX and OSXSAVE
+    if ((ecx & avx_os) != avx_os) return false;
+    constexpr unsigned xstate = 0xe6; // XMM, YMM, opmask, ZMM_hi256, hi16_ZMM
+    if ((_xgetbv(0) & xstate) != xstate) return false;
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
+    unsigned required = (1u << 16) | (1u << 30); // AVX512F and AVX512BW
+    // Zig compiles this translation unit for x86_64_v4. Also guard any
+    // additional AVX-512 subsets the compiler is free to use.
+#if defined(__AVX512DQ__)
+    required |= 1u << 17;
+#endif
+#if defined(__AVX512CD__)
+    required |= 1u << 28;
+#endif
+#if defined(__AVX512VL__)
+    required |= 1u << 31;
+#endif
+    return (ebx & required) == required;
 }
 
 // Initialized once before main() — avoids any __cxa_guard check on hot calls.

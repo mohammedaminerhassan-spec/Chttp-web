@@ -710,6 +710,28 @@ static void test_split_request() {
     server.stop();
 }
 
+static void test_simd_dispatch() {
+    // Exercise the same unaligned ranges on hosts with and without AVX-512.
+    std::uint8_t storage[600]{};
+    auto* bytes = storage + 1;
+    auto* chars = reinterpret_cast<const char*>(bytes);
+    const std::uint8_t key[] = {0x13, 0x47, 0xa2, 0xfe};
+    for (std::size_t n : {255u, 256u, 257u, 319u, 320u, 513u}) {
+        std::memset(storage, 0, sizeof(storage));
+        bytes[n - 1] = 'x';
+        bytes[n] = 'y';
+        CHECK(simd::find_byte(chars, n, 'x') == chars + n - 1);
+        CHECK(simd::find_byte(chars, n, 'y') == nullptr);
+        CHECK(simd::has_either_byte(chars, n, 'y', 'x'));
+        CHECK(!simd::has_either_byte(chars, n, 'y', 'z'));
+        simd::ws_xor_mask(bytes, n, key);
+        for (std::size_t i = 0; i < n; ++i) {
+            CHECK(bytes[i] == (key[i & 3] ^ (i + 1 == n ? 'x' : 0)));
+        }
+        CHECK(storage[0] == 0 && bytes[n] == 'y');
+    }
+}
+
 static void test_websocket() {
     // Official RFC 6455 test vector!
     std::string accept = ws::compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==");
@@ -1715,6 +1737,7 @@ int main() {
     test_h2_session();
     test_h2_continuation_and_flow();
     test_split_request();
+    test_simd_dispatch();
     test_websocket();
     test_ws_live_and_broadcast();
     test_router();
