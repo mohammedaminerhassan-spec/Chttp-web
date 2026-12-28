@@ -518,7 +518,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             scratch_out.append(reinterpret_cast<const char*>(src + pos), slen);
             out_len = slen;
         } else {
-            if (!huff_decode(src + pos, slen, scratch_out, max_header_list_size_)) return false;
+            if (!huff_decode(src + pos, slen, scratch_out, scratch_limit)) return false;
             out_len = scratch_out.size() - out_off;
         }
         out = std::string_view(scratch_out.data() + out_off, out_len);
