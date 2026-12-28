@@ -1003,6 +1003,16 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 pr = Http1Parser::parse_request(view, req, consumed);
             } else if (pr == ParseResult::Incomplete) {
                 const std::uint64_t nowms = w->now_ms ? w->now_ms : steady_now_ms();
+                if (st->headers_done && st->header_end > cfg_.max_header_size) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    reset_http_inc(conn);
+                    conn->state = ConnState::Closing;
+                    return;
+                }
                 if (st->headers_done && st->content_length > max_body) {
                     char err_buf[256];
                     Http1Builder b(err_buf, sizeof(err_buf));
@@ -1023,8 +1033,10 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     conn->expect_continue_sent = true;
                 }
                 const std::size_t cap = st->headers_done
-                                            ? (max_body + cfg_.max_header_size)
-                                            : cfg_.max_header_size;
+                    ? (max_body > (std::numeric_limits<std::size_t>::max)() - cfg_.max_header_size
+                           ? (std::numeric_limits<std::size_t>::max)()
+                           : max_body + cfg_.max_header_size)
+                    : cfg_.max_header_size;
                 if (CHTTP_UNLIKELY(view.size() > cap)) {
                     char err_buf[256];
                     Http1Builder b(err_buf, sizeof(err_buf));
