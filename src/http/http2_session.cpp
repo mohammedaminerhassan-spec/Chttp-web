@@ -119,6 +119,7 @@ void Session::consume_out(std::size_t n) noexcept {
 }
 
 void Session::start() noexcept {
+    if (closed_) return;
     if (role_ == Role::Client) {
         append_out(reinterpret_cast<const std::uint8_t*>(kClientPreface.data()), kClientPreface.size());
     }
@@ -259,7 +260,7 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
                 hpack_enc_.set_max_table_bytes(std::min<std::uint32_t>(val, kH2HeaderTableSize));
                 break;
             case 0x2:
-                if (val > 1u || role_ == Role::Server) {
+                if (val > 1u || role_ == Role::Client) {
                     send_goaway(ErrorCode::ProtocolError);
                     closed_ = true;
                     return;
