@@ -255,7 +255,10 @@ TcpSocket TcpSocket::accept_one() noexcept {
     if (!valid()) return {};
     sockaddr_storage ss{};
     socklen_t len = sizeof(ss);
-    const int c = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int c;
+    do {
+        c = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    } while (c < 0 && errno == EINTR);
     if (c < 0) return {};
     TcpSocket client(c);
     // TCP_NODELAY is inherited from the listening socket on Linux.
@@ -303,28 +306,30 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
 IoResult TcpSocket::recv_some(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
     out_read = 0;
     if (!valid() || cap == 0) return IoResult::Error;
-    const ssize_t n = ::recv(fd_, dst, cap, 0);
+    ssize_t n;
+    do { n = ::recv(fd_, dst, cap, 0); } while (n < 0 && errno == EINTR);
     if (n > 0) {
         out_read = static_cast<std::size_t>(n);
         return IoResult::Ok;
     }
     if (n == 0) return IoResult::Eof;
     const int err = errno;
-    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
+    if (err == EAGAIN || err == EWOULDBLOCK) return IoResult::WouldBlock;
     return IoResult::Error;
 }
 
 IoResult TcpSocket::send_some(const std::uint8_t* src, std::size_t len, std::size_t& out_sent) noexcept {
     out_sent = 0;
     if (!valid() || len == 0) return IoResult::Error;
-    const ssize_t n = ::send(fd_, src, len, MSG_NOSIGNAL);
+    ssize_t n;
+    do { n = ::send(fd_, src, len, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
     if (n > 0) {
         out_sent = static_cast<std::size_t>(n);
         return IoResult::Ok;
     }
     if (n == 0) return IoResult::WouldBlock;
     const int err = errno;
-    if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
+    if (err == EAGAIN || err == EWOULDBLOCK) return IoResult::WouldBlock;
     return IoResult::Error;
 }
 
