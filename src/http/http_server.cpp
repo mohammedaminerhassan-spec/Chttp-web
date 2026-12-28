@@ -1176,6 +1176,21 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             return;
         }
 
+        // Enforce the configured header limit even when the entire request,
+        // including its headers, arrived in a single read and parsed Complete.
+        const std::size_t header_bytes = req.chunked
+            ? consumed
+            : (consumed >= req.body.size() ? consumed - req.body.size() : 0);
+        if (CHTTP_UNLIKELY(header_bytes > cfg_.max_header_size)) {
+            char err_buf[256];
+            Http1Builder b(err_buf, sizeof(err_buf));
+            auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
+            if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+            write_or_queue(conn, resp_sv.data(), resp_sv.size());
+            conn->state = ConnState::Closing;
+            break;
+        }
+
         if (CHTTP_UNLIKELY(req.content_length > max_body)) {
             char err_buf[256];
             Http1Builder b(err_buf, sizeof(err_buf));
