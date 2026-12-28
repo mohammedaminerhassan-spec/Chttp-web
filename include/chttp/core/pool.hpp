@@ -188,13 +188,8 @@ public:
             block_count_ = 0;
             return;
         }
-        FreeNode* head = nullptr;
-        for (std::size_t i = block_count_; i > 0; --i) {
-            auto* node = reinterpret_cast<FreeNode*>(memory_ + (i - 1) * block_size_);
-            node->next = head;
-            head = node;
-        }
-        free_head_ = head;
+        // Fresh blocks need no initialization. Only touch a page when the
+        // caller actually uses it, as in ObjectPool.
     }
 
     ~SlabPool() noexcept {
@@ -205,7 +200,11 @@ public:
     SlabPool& operator=(const SlabPool&) = delete;
 
     [[nodiscard]] CHTTP_FORCE_INLINE void* alloc() noexcept {
-        if (CHTTP_UNLIKELY(!free_head_)) return nullptr;
+        if (!free_head_) {
+            if (CHTTP_UNLIKELY(next_fresh_ == block_count_)) return nullptr;
+            ++active_;
+            return memory_ + next_fresh_++ * block_size_;
+        }
         FreeNode* node = free_head_;
         free_head_ = node->next;
         ++active_;
@@ -213,7 +212,8 @@ public:
     }
 
     CHTTP_FORCE_INLINE void free(void* ptr) noexcept {
-        if (CHTTP_UNLIKELY(!owns(ptr) || active_ == 0)) return;
+        if (CHTTP_UNLIKELY(!owns(ptr) || active_ == 0 ||
+                           static_cast<std::uint8_t*>(ptr) >= memory_ + next_fresh_ * block_size_)) return;
         auto* node = static_cast<FreeNode*>(ptr);
         node->next = free_head_;
         free_head_ = node;
@@ -243,6 +243,7 @@ private:
 
     std::size_t   block_size_;
     std::size_t   block_count_;
+    std::size_t   next_fresh_ = 0;
     std::size_t   active_;
     std::uint8_t* memory_;
     FreeNode*     free_head_;

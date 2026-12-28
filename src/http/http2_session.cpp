@@ -85,7 +85,9 @@ void Session::release_stream(StreamBuffer* sb) noexcept {
     sb->req_started = false;
     // Retain a small pool (capacities stay warm); free beyond that so a
     // burst of huge streams cannot pin memory for the session's lifetime.
-    if (stream_pool_.size() < 16) {
+    constexpr std::size_t kMaxRetainedBody = 64 * 1024;
+    if (stream_pool_.size() < 16 && sb->body.capacity() <= kMaxRetainedBody &&
+        sb->pending_body.capacity() <= kMaxRetainedBody) {
         stream_pool_.push_back(sb);
     } else {
         delete sb;
@@ -406,6 +408,13 @@ void Session::finish_headers(std::uint32_t stream_id, StreamBuffer* sb, bool end
     }
     sb->hpack_frag.clear();
 
+    // Informational responses precede the final header block and do not
+    // turn it into trailers. Their HPACK updates have already been applied.
+    if (first_headers && role_ == Role::Client && !end_stream) {
+        for (const auto& field : decoded) {
+            if (field.name == ":status" && field.value.size() == 3 && field.value[0] == '1') return;
+        }
+    }
     if (first_headers) {
         sb->req.reset();
         sb->req_started = true;

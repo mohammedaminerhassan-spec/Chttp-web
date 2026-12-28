@@ -91,8 +91,9 @@ public:
     Router& router() noexcept { return router_; }
     void on_websocket(std::string_view path, WsMessageHandler handler);
 
-    // Optional TLS configuration (OpenSSL TLS 1.3 + ALPN)
-    bool enable_tls(std::string_view cert_pem, std::string_view key_pem) noexcept;
+    // Configure PEM file paths before starting any workers. A failed
+    // replacement preserves the previous TLS context.
+    bool enable_tls(std::string_view cert_pem_path, std::string_view key_pem_path) noexcept;
 
     // Bind listening socket (useful when cfg.port == 0 for ephemeral tests)
     bool bind() noexcept;

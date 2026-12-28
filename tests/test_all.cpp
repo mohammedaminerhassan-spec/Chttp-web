@@ -44,6 +44,14 @@ static void test_arena_and_pool() {
     CHECK(slab_block != nullptr && small_slab.active() == 1);
     small_slab.free(slab_block);
     CHECK(small_slab.active() == 0);
+    CHECK(small_slab.alloc() == slab_block);
+    void* second = small_slab.alloc();
+    void* third = small_slab.alloc();
+    void* fourth = small_slab.alloc();
+    CHECK(second && third && fourth && small_slab.active() == 4);
+    CHECK(small_slab.alloc() == nullptr);
+    small_slab.free(third);
+    CHECK(small_slab.alloc() == third);
     SlabPool invalid_slab(32, 4, 3);
     CHECK(invalid_slab.capacity() == 0 && invalid_slab.alloc() == nullptr);
     SlabPool overflow_slab((std::numeric_limits<std::size_t>::max)() / 2, 3, 64);
@@ -281,6 +289,29 @@ static void test_http1_validation_boundaries() {
     CHECK(Http1Parser::parse_request(huge, req, used) == ParseResult::Incomplete && used == 0);
     CHECK(Http1Parser::parse_request_incremental(huge, req, used, st) ==
           ParseResult::Incomplete && used == 0);
+
+    for (std::size_t n = 1; n <= 80; ++n) {
+        const auto path = "/" + std::string(n, 'a');
+        const auto wire = "GET " + path + "?q=1 HTTP/1.1\r\nHost: x\r\n\r\n";
+        for (auto split : {wire.size() - 1, wire.size()}) {
+            const auto bytes = std::string_view(wire).substr(0, split);
+            HttpRequest inc;
+            Http1Parser::IncrementalState state;
+            std::size_t other = 0;
+            const auto r = Http1Parser::parse_request(bytes, req, used);
+            CHECK(r == Http1Parser::parse_request_incremental(bytes, inc, other, state));
+            CHECK(used == other);
+            if (split == wire.size()) {
+                CHECK(r == ParseResult::Complete && req.path == path && req.query == "q=1");
+                CHECK(req.path == inc.path && req.target == inc.target);
+            } else CHECK(r == ParseResult::Incomplete);
+        }
+    }
+    for (auto status : {"HTTP/1.1 -12 Invalid\r\n\r\n", "HTTP/1.1 2000 OK\r\n\r\n",
+                        "HTTP/1.1 099 Invalid\r\n\r\n", "HTTP/1.1 600 Invalid\r\n\r\n"}) {
+        HttpResponseView resp;
+        CHECK(Http1Parser::parse_response(status, resp, used) == ParseResult::Error);
+    }
 
     // Exercise scalar, SSE2 and AVX2 positions, including bytes after a CRLF.
     for (int n : {0, 10, 11, 12, 26, 27, 28, 60}) {
@@ -908,6 +939,67 @@ static void test_server_and_client_loopback() {
     CHECK(st.total_requests == 3);
     std::printf("  Idle Connection struct : %zu bytes (was ~40 KB!)\n", st.conn_struct_size);
     server.stop();
+}
+
+static void test_http_client_framing() {
+    const auto query = HttpClient::parse_url("http://example.org?next=/a/b#client");
+    CHECK(query.valid && query.host == "example.org" && query.path == "/?next=/a/b");
+    const auto ipv6 = HttpClient::parse_url("https://[::1]:8443/path#section");
+    CHECK(ipv6.valid && ipv6.host == "::1" && ipv6.port == 8443 && ipv6.path == "/path");
+    CHECK(!HttpClient::parse_url("http://[::1").valid);
+    CHECK(!HttpClient::parse_url("http://host:0").valid);
+    CHECK(!HttpClient::parse_url("http://user@host/").valid);
+    HttpClient client(2000);
+    CHECK(!client.request(HttpMethod::GET, "127.0.0.1", 80, "/", {}, {}, true, false, nullptr, 1).ok);
+
+    // A single TCP read can contain multiple interim replies plus the final
+    // response. A 304's Content-Length is metadata, not bytes to subtract.
+    auto listener = TcpSocket::listen_tcp("127.0.0.1", 0);
+    CHECK(listener.valid());
+    if (!listener.valid()) return;
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    CHECK(::getsockname(listener.native_handle(), reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const auto port = ntohs(addr.sin_port);
+    const auto url = "http://127.0.0.1:" + std::to_string(port) + "/index#fragment";
+    bool served = false;
+    std::thread peer([&] {
+        TcpSocket socket;
+        for (int i = 0; i < 2000 && !socket.valid(); ++i) {
+            socket = listener.accept_one();
+            if (!socket.valid()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!socket.valid() || !socket.set_nonblocking(false)) return;
+        socket.set_recv_timeout_ms(2000);
+        socket.set_send_timeout_ms(2000);
+        for (std::string_view reply : {
+                 "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n"
+                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                 "HTTP/1.1 304 Not Modified\r\nContent-Length: 123456\r\n\r\n",
+                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"}) {
+            std::string request;
+            std::uint8_t buf[512];
+            while (request.find("\r\n\r\n") == std::string::npos) {
+                std::size_t n = 0;
+                if (socket.recv_some(buf, sizeof(buf), n) != IoResult::Ok) return;
+                request.append(reinterpret_cast<const char*>(buf), n);
+            }
+            if (!request.starts_with("GET /index HTTP/1.1\r\n")) return;
+            std::size_t sent = 0;
+            if (!socket.send_all_blocking(reinterpret_cast<const std::uint8_t*>(reply.data()),
+                                           reply.size(), sent)) return;
+        }
+        served = true;
+    });
+    const auto first = client.get(url);
+    CHECK(first.ok && first.status_code == 200 && first.body == "ok");
+    const auto second = client.get(url);
+    CHECK(second.ok && second.status_code == 304 && second.body.empty());
+    CHECK(second.raw_headers == "HTTP/1.1 304 Not Modified\r\nContent-Length: 123456\r\n\r\n");
+    const auto third = client.get(url);
+    CHECK(third.ok && third.body == "ok");
+    peer.join();
+    CHECK(served);
 }
 
 static void test_http_client_features() {
@@ -1629,6 +1721,7 @@ int main() {
     test_json();
     test_timer_wheel();
     test_server_and_client_loopback();
+    test_http_client_framing();
     test_http_client_features();
     test_accept_after_pool_free();
     test_read_backpressure();

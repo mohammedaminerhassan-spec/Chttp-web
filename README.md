@@ -75,26 +75,27 @@ if (r.ok) std::printf("%d %s\n", r.status_code, r.body.c_str());
 auto p = client.post("http://127.0.0.1:8080/echo", "{\"a\":1}", "application/json");
 ```
 
-TLS 1.3 with ALPN (`h2` or `http/1.1`) — pass PEM **contents** (not paths):
+For TLS 1.2 or 1.3 with ALPN, pass the certificate chain and private key
+as PEM **file paths** before binding. Stop startup if setup fails.
 
 ```cpp
-server.enable_tls(cert_pem, key_pem); // before bind()/run()
+if (!server.enable_tls("certs/fullchain.pem", "certs/privkey.pem")) return 1;
 ```
 
-Note: register all routes/middleware **before** serving; the router is read
-concurrently by worker threads afterwards.
+Register routes and middleware before starting workers. The workers share
+the router during request handling.
 
 ## Features
 
 - **Core Memory**: cache-line aligned `Arena` bump allocator, intrusive `ObjectPool`
-  with lazy slot hand-out (untouched capacity costs 0 RSS), `FixedVector` /
+  and `SlabPool` with lazy allocation of fresh slots, `FixedVector` /
   `SmallVector`, power-of-2 `RingBuffer`, wait-free `SpscQueue`, O(1) hashed
   `TimerWheel`, 1-second `DateCache`.
 - **Event Loop**: Linux `epoll` (edge-triggered + O(1) `fd_to_idx_` dispatch,
   spin-before-block after busy polls) as default, with an opt-in `io_uring`
   backend (`ServerConfig::use_io_uring`, batched receives across connections,
-  auto-fallback to epoll) that measured faster for many-connection WebSocket
-  echo; Windows `WSAPoll`. Per-worker `SO_REUSEPORT` sockets, opt-in pinning.
+  fallback to epoll). Linux only, with per-worker `SO_REUSEPORT` sockets
+  and optional CPU pinning.
 - **Routing**: O(1) hash map for static routes (per-worker word-key cache on the
   hot path) + segment trie for `:param` / `*wildcard` routes. Captureless
   handlers dispatch through a raw function pointer (no `std::function` erasure);
@@ -103,7 +104,7 @@ concurrently by worker threads afterwards.
   auth short-circuit, logging) running before the handler, 404s included.
 - **Static Files**: `router().serve_static(prefix, root)` — GET/HEAD, MIME by
   extension, canonical-path traversal/symlink protection, size cap.
-- **HTTP/1.1**: zero-copy SIMD (AVX2/SSE2/SWAR) parser with smuggling/flood/
+- **HTTP/1.1**: zero-copy SIMD (AVX2/SSE2 with a scalar fallback) parser with smuggling/flood/
   overflow guards, single-pass request-line scan, and a zero-allocation builder
   with per-worker response templates. Body-size/header-size/idle-timeout DoS caps.
 - **HTTP/2 & TLS**: OpenSSL TLS 1.2/1.3 Memory BIOs with ALPN (`h2`, `http/1.1`),
@@ -115,9 +116,10 @@ concurrently by worker threads afterwards.
 - **HTTP Client**: keep-alive HTTP/1.1 + HTTPS client with TLS verification.
 - **JSON**: `simdjson` On-Demand parser, zero-allocation `JsonWriter`
   (SIMD escape scan), and a `yyjson` RAII wrapper with fixed pool allocators.
-- **Ultra-low RAM**: shared per-worker buffers and lazy pools; the idle
-  `Connection` is 88 bytes with on-demand `pending_tx` / `partial_rx` /
-  `ws_frag` / `tls` / `h2` allocations only.
+- **Connection memory** uses shared per-worker buffers and allocates pending
+  writes, partial reads, WebSocket fragments, TLS and HTTP/2 state as needed.
+  Check `server.stats().conn_struct_size` for the inline size in your build.
+  The figure excludes socket buffers and dynamically allocated storage.
 
 ## Build & Test
 
@@ -135,13 +137,16 @@ Options: `CHTTP_ENABLE_TLS` (OpenSSL, default ON), `CHTTP_BUILD_TESTS`,
 
 ## Benchmark Arena (GitHub Actions)
 
-`benchmarks/arena/` contains equivalent `/plaintext` and `/json` servers for
-Chttp-web, Actix-web, ntex, Proa/Axum, Drogon+Trantor, and Cinatra. The workflow
-`.github/workflows/benchmark.yml` builds everything on `ubuntu-latest` (Chttp
-with clang++, PGO training, and a fully static binary), runs `wrk` (standard,
-pipelined ×16, and JSON), records Idle/Peak RSS, and publishes a Markdown
-comparison table in the run summary. Absolute numbers vary strongly with
-runner load — compare rankings *within* a single run.
+The Linux workflow tests Chttp-web and attempts to build uWebSockets,
+Cinatra, Actix-web, monoio, gnet and http.zig. It first tries a static musl
+build of Chttp-web with Zig, then falls back to Clang with profile-guided
+optimization when a profile is available. The arena uses plain HTTP with
+epoll for Chttp-web.
+
+The workflow runs `wrk` for plaintext, 16-request pipelines and JSON.
+The summary reports idle RSS and the highest RSS sampled every 50 ms.
+Shorter spikes can be missed. Check the raw artifact for failed requests
+and compare runs on the same machine with the same concurrency.
 
 ## License
 

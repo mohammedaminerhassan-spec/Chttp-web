@@ -231,70 +231,63 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     const char* end = data + len;
 
     // 1. Parse request line: METHOD SP TARGET SP HTTP/1.x\r\n
-    // AVX2 fast path: one 32-byte load yields CR/SP/? masks for the whole
-    // line (the common case). Any doubt falls back to the generic path
-    // below, which reproduces every Error/Incomplete outcome exactly.
+    // A pair of AVX2 loads covers typical request lines. Keep masks local to
+    // the line so a binary body or a pipelined request cannot affect parsing.
     const char* p = nullptr;
     bool line_parsed_fast = false;
 #if defined(__AVX2__)
     if (len >= 32) {
-        const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
-        const int cr_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('\r')));
-        if (CHTTP_LIKELY(cr_mask != 0)) {
-            const std::size_t cr_pos = static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(cr_mask)));
-            const auto ctrl = _mm256_or_si256(
-                _mm256_cmpeq_epi8(_mm256_min_epu8(chunk, _mm256_set1_epi8(31)), chunk),
-                _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(0x7f)));
-            const unsigned before_cr = (1u << cr_pos) - 1u;
-            if (CHTTP_UNLIKELY(static_cast<unsigned>(_mm256_movemask_epi8(ctrl)) & before_cr)) {
-                return ParseResult::Error;
+        auto mask = [](__m256i bytes, char c) noexcept -> std::uint64_t {
+            return static_cast<unsigned>(_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(c))));
+        };
+        auto controls = [](__m256i bytes) noexcept -> std::uint64_t {
+            const auto low = _mm256_cmpeq_epi8(_mm256_min_epu8(bytes, _mm256_set1_epi8(31)), bytes);
+            const auto del = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(0x7f));
+            return static_cast<unsigned>(_mm256_movemask_epi8(_mm256_or_si256(low, del)));
+        };
+        const auto first = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+        std::uint64_t cr = mask(first, '\r');
+        std::uint64_t spaces = mask(first, ' ');
+        std::uint64_t query = mask(first, '?');
+        std::uint64_t bad = controls(first);
+        if (!cr && len >= 64) {
+            const auto second = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + 32));
+            cr = mask(second, '\r') << 32;
+            spaces |= mask(second, ' ') << 32;
+            query |= mask(second, '?') << 32;
+            bad |= controls(second) << 32;
+        }
+        if (cr) {
+            const std::size_t end_line = std::countr_zero(cr);
+            if (end_line + 1 >= len) return ParseResult::Incomplete;
+            const auto before_cr = (std::uint64_t{1} << end_line) - 1;
+            if (CHTTP_UNLIKELY(data[end_line + 1] != '\n' || (bad & before_cr))) return ParseResult::Error;
+            spaces &= before_cr;
+            const auto rest = spaces & (spaces - 1);
+            if (CHTTP_UNLIKELY(!rest)) return ParseResult::Error;
+            const std::size_t sp1 = std::countr_zero(spaces);
+            const std::size_t sp2 = std::countr_zero(rest);
+            if (CHTTP_UNLIKELY(sp2 == sp1 + 1 || end_line - sp2 != 9)) return ParseResult::Error;
+            out.method = parse_method({data, sp1});
+            if (CHTTP_UNLIKELY(out.method == HttpMethod::UNKNOWN)) return ParseResult::Error;
+            if (CHTTP_UNLIKELY(std::memcmp(data + sp2 + 1, "HTTP/1.1", 8) != 0)) {
+                if (std::memcmp(data + sp2 + 1, "HTTP/1.0", 8) != 0) return ParseResult::Error;
+                out.minor_version = 0;
+                out.keep_alive = false;
             }
-            const int sp_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(' ')));
-            const unsigned sp_before = static_cast<unsigned>(sp_mask) & before_cr;
-            const unsigned sp_rest = sp_before & (sp_before - 1u);
-            if (CHTTP_LIKELY(cr_pos + 1 < len && data[cr_pos + 1] == '\n' && sp_before != 0 && sp_rest != 0)) {
-                const std::size_t sp1_pos = static_cast<std::size_t>(std::countr_zero(sp_before));
-                // countr_zero(sp_rest) is already the absolute bit offset from `data`.
-                const std::size_t sp2_pos = static_cast<std::size_t>(std::countr_zero(sp_rest));
-                const std::size_t target_len = sp2_pos - sp1_pos - 1;
-                const std::size_t ver_off = sp2_pos + 1;
-                const std::size_t ver_len = cr_pos - ver_off;
-                const HttpMethod m = (CHTTP_LIKELY(sp1_pos == 3 && data[0] == 'G' && data[1] == 'E' && data[2] == 'T'))
-                                         ? HttpMethod::GET
-                                         : parse_method({data, sp1_pos});
-                std::uint64_t ver_word = 0;
-                if (CHTTP_LIKELY(ver_len == 8)) std::memcpy(&ver_word, data + ver_off, 8);
-                const bool is11 = (std::endian::native == std::endian::little)
-                                      ? (ver_len == 8 && ver_word == 0x312E312F50545448ULL) // "HTTP/1.1"
-                                      : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.1", 8) == 0);
-                const bool is10 = !is11 && ((std::endian::native == std::endian::little)
-                                      ? (ver_len == 8 && ver_word == 0x302E312F50545448ULL) // "HTTP/1.0"
-                                      : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0));
-                if (CHTTP_LIKELY(m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10))) {
-                    out.method = m;
-                    out.target = {data + sp1_pos + 1, target_len};
-                    const int q_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('?')));
-                    if (CHTTP_UNLIKELY(q_mask != 0)) {
-                        // '?' must lie strictly between sp1 and sp2 (inside target).
-                        const unsigned q_range = ((1u << sp2_pos) - 1u) & ~((1u << (sp1_pos + 1)) - 1u);
-                        const unsigned q_bits = static_cast<unsigned>(q_mask) & q_range;
-                        if (q_bits != 0) {
-                            const std::size_t q_pos = static_cast<std::size_t>(std::countr_zero(q_bits));
-                            const std::size_t qrel = q_pos - (sp1_pos + 1);
-                            out.path  = out.target.substr(0, qrel);
-                            out.query = out.target.substr(qrel + 1);
-                        } else {
-                            out.path = out.target;
-                        }
-                    } else {
-                        out.path = out.target;
-                    }
-                    out.minor_version = is11 ? 1 : 0;
-                    out.keep_alive    = is11;
-                    p = data + cr_pos + 2;
-                    line_parsed_fast = true;
-                }
+            out.target = {data + sp1 + 1, sp2 - sp1 - 1};
+            // A recognized method never contains a question mark.
+            query &= (std::uint64_t{1} << sp2) - 1;
+            if (query) {
+                const std::size_t q = std::countr_zero(query) - sp1 - 1;
+                out.path = out.target.substr(0, q);
+                out.query = out.target.substr(q + 1);
+            } else {
+                out.path = out.target;
             }
+            p = data + end_line + 2;
+            line_parsed_fast = true;
         }
     }
 #endif
@@ -360,20 +353,12 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         // Reject obs-fold (leading SP/HTAB) per RFC 9112 §5.2
         if (CHTTP_UNLIKELY(p[0] == ' ' || p[0] == '\t')) return ParseResult::Error;
 
-        // Ultra-fast single-pass "Host: <val>\r\n" inline scan: skips the
-        // generic header scanner + colon lookup when the line is
-        // "Host:" (present in virtually every HTTP/1.1 request).
+        // Host has a known colon, so only scan the value for the first
+        // control byte. The scalar tail also handles short split reads.
         if (CHTTP_LIKELY(end - p >= 7 && is_host_colon(p))) {
-            const char* vp = p + 5;
-            const char* nl = nullptr;
-            bool bad = false;
-            while (vp < end) {
-                const unsigned char ch = static_cast<unsigned char>(*vp);
-                if (ch == '\r') { nl = vp; break; }
-                if (CHTTP_UNLIKELY(invalid_field_byte(ch))) { bad = true; break; }
-                ++vp;
-            }
-            if (CHTTP_UNLIKELY(bad)) return ParseResult::Error;
+            const auto scan = scan_header_line(p + 5, end);
+            if (CHTTP_UNLIKELY(scan.bad)) return ParseResult::Error;
+            const char* nl = scan.cr;
             if (CHTTP_UNLIKELY(!nl)) {
                 return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
             }
@@ -402,7 +387,6 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        // Bare LF/NUL anywhere before the CR was already rejected by the scan.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
@@ -425,7 +409,8 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 break;
             case 10:
                 if (simd::eq_icase_lower_lit(name, "connection")) {
-                    if (header_has_token_icase(value, "close")) out.keep_alive = false;
+                    if (simd::eq_icase_lower_lit(value, "keep-alive")) out.keep_alive = true;
+                    else if (header_has_token_icase(value, "close")) out.keep_alive = false;
                     else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
                 }
                 break;
@@ -718,7 +703,8 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
     if (CHTTP_UNLIKELY(status_line[8] != ' ')) return ParseResult::Error;
     int code = 0;
     const auto [ptr, ec] = std::from_chars(status_line.data() + 9, status_line.data() + 12, code, 10);
-    if (ec != std::errc{} || ptr != status_line.data() + 12) return ParseResult::Error;
+    if (ec != std::errc{} || ptr != status_line.data() + 12 || code < 100 || code > 599 ||
+        (status_line.size() > 12 && status_line[12] != ' ')) return ParseResult::Error;
     out.status_code = code;
 
     if (status_line.size() > 13 && status_line[12] == ' ') {
@@ -754,7 +740,6 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
 
         const std::string_view name(p, static_cast<std::size_t>(colon - p));
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
-        // Bare LF/NUL anywhere before the CR was already rejected by the scan.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
@@ -764,7 +749,8 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         switch (name.size()) {
             case 10:
                 if (simd::eq_icase_lower_lit(name, "connection")) {
-                    if (header_has_token_icase(value, "close")) out.keep_alive = false;
+                    if (simd::eq_icase_lower_lit(value, "keep-alive")) out.keep_alive = true;
+                    else if (header_has_token_icase(value, "close")) out.keep_alive = false;
                     else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
                 }
                 break;

@@ -202,9 +202,10 @@ void HttpServer::on_websocket(std::string_view path, WsMessageHandler handler) {
     ws_handler_ = std::move(handler);
 }
 
-bool HttpServer::enable_tls(std::string_view cert_pem, std::string_view key_pem) noexcept {
-    tls_enabled_ = tls_ctx_.init_server(cert_pem, key_pem, true);
-    return tls_enabled_;
+bool HttpServer::enable_tls(std::string_view cert_pem_path, std::string_view key_pem_path) noexcept {
+    if (!tls_ctx_.init_server(cert_pem_path, key_pem_path, true)) return false;
+    tls_enabled_ = true;
+    return true;
 }
 
 bool HttpServer::bind() noexcept {
@@ -1423,16 +1424,12 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
         std::string_view full_body = resp.body();
         std::string_view body = head_request ? std::string_view{} : full_body;
-        const std::optional<std::size_t> cl_override =
-            resp.content_length_override.has_value()
-                ? resp.content_length_override
-                : (head_request ? std::optional<std::size_t>(full_body.size()) : std::nullopt);
         bool built_fast = false;
 
         // Template fast path: 200 + known content-type + no extra headers.
         // Header prefix/suffix are strictly synced to DateCache::current_sec().
         if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty() &&
-                         !head_request && !cl_override.has_value())) {
+                         !head_request && !resp.content_length_override.has_value())) {
             int kind = (resp.content_type.data() == resp.ct_ptr_) ? static_cast<int>(resp.ct_kind_) : -1;
             if (CHTTP_UNLIKELY(kind < 0)) {
                 kind = ct_eq(resp.content_type, "text/plain; charset=utf-8") ? 0
@@ -1597,7 +1594,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 while (v >= 10) { v /= 10; ++d; }
                 return d;
             };
-            const std::size_t clen = cl_override.value_or(body.size());
+            const std::size_t clen = resp.content_length_override.value_or(head_request ? full_body.size() : body.size());
             std::size_t need = body.size();
             need += (resp.status_code == 200)
                         ? 17
@@ -1621,7 +1618,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 auto wire = builder.build_response(
                     resp.status_code, resp.content_type, body,
                     req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                    cl_override, cfg_.send_date_header);
+                    clen, cfg_.send_date_header);
                 cork_pos += wire.size();
             } else {
                 if (cork_pos > 0) {
@@ -1633,7 +1630,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     auto wire = builder.build_response(
                         resp.status_code, resp.content_type, body,
                         req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                        cl_override, cfg_.send_date_header);
+                        clen, cfg_.send_date_header);
                     cork_pos = wire.size();
                 } else {
                     // Reusable grow-only scratch: zero malloc after warmup
@@ -1644,7 +1641,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     auto wire = builder.build_response(
                         resp.status_code, resp.content_type, body,
                         req.keep_alive, resp.extra_headers.data(), resp.extra_headers.size(),
-                        cl_override, cfg_.send_date_header);
+                        clen, cfg_.send_date_header);
                     if (!wire.empty()) write_or_queue(conn, wire.data(), wire.size());
                     if (scratch.capacity() > (4u << 20)) std::string{}.swap(scratch);
                 }

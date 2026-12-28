@@ -36,7 +36,7 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build_asan --parallel
-          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1 ./build_asan/chttp_tests
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1 ./build_asan/chttp_tests
 
   arena:
     runs-on: ubuntu-latest
@@ -60,6 +60,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache: false  # go.sum is produced later by the optional gnet build
 
       - name: Setup Zig toolchain
         continue-on-error: true

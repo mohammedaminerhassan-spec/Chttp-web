@@ -53,9 +53,11 @@
 // ============================================================================
 namespace chttp {
 
-// Prefer the ABI destructive-interference size (128 on Apple-silo / some ARM,
-// 64 on x86_64 and Neoverse/Ampere); fall back to the universal 64 B line.
-#if defined(__cpp_lib_hardware_interference_size) && __cpp_lib_hardware_interference_size >= 201703L
+// Public pool and queue layouts must agree across independently tuned x86
+// translation units. GCC's interference size may change with -mtune.
+#if defined(CHTTP_ARCH_X64)
+inline constexpr std::size_t kCacheLineSize = 64;
+#elif defined(__cpp_lib_hardware_interference_size) && __cpp_lib_hardware_interference_size >= 201703L
 inline constexpr std::size_t kCacheLineSize = std::hardware_destructive_interference_size;
 #else
 inline constexpr std::size_t kCacheLineSize = 64;
