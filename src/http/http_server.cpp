@@ -6,6 +6,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 #if defined(__AVX2__)
   #include <immintrin.h>
@@ -1076,6 +1077,22 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             const char* he = simd::find_header_end(view.data(), view.size());
             const bool headers_complete = (he != nullptr);
 
+            // Enforce the header limit as soon as CRLFCRLF is present, even
+            // if the declared request body has not arrived yet. This prevents
+            // a slow body sender from pinning an oversized header buffer.
+            if (headers_complete) {
+                const std::size_t header_bytes = static_cast<std::size_t>(he - view.data()) + 4;
+                if (CHTTP_UNLIKELY(header_bytes > cfg_.max_header_size)) {
+                    char err_buf[256];
+                    Http1Builder b(err_buf, sizeof(err_buf));
+                    auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
+                    if (cork_pos > 0) write_or_queue(conn, w->send_buf.data(), cork_pos);
+                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
+                    conn->state = ConnState::Closing;
+                    return;
+                }
+            }
+
             // Reject oversized bodies before sending 100 Continue.
             if (CHTTP_UNLIKELY(req.content_length > max_body)) {
                 char err_buf[256];
@@ -1103,8 +1120,10 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
             // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
             const std::size_t cap = headers_complete
-                                        ? (max_body + cfg_.max_header_size)
-                                        : cfg_.max_header_size;
+                ? (max_body > (std::numeric_limits<std::size_t>::max)() - cfg_.max_header_size
+                       ? (std::numeric_limits<std::size_t>::max)()
+                       : max_body + cfg_.max_header_size)
+                : cfg_.max_header_size;
             if (CHTTP_UNLIKELY(view.size() > cap)) {
                 char err_buf[256];
                 Http1Builder b(err_buf, sizeof(err_buf));
