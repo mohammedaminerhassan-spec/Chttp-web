@@ -75,6 +75,12 @@ static void test_arena_and_pool() {
     Item* b = pool.acquire(Item{30, 40});
     CHECK(a && b && a->x == 10 && b->y == 40);
     CHECK(pool.active() == 2);
+    CHECK(pool.owns(a) && pool.index_of(a) == 0);
+    CHECK(pool.at_index(8) == nullptr);
+    CHECK(!pool.owns(nullptr) && !pool.owns(reinterpret_cast<void*>(1)));
+    int foreign = 0;
+    pool.release(reinterpret_cast<Item*>(&foreign));
+    CHECK(pool.active() == 2);
     pool.release(a);
     pool.release(b);
     CHECK(pool.active() == 0);
