@@ -78,8 +78,8 @@ static void test_arena_and_pool() {
     CHECK(pool.owns(a) && pool.index_of(a) == 0);
     CHECK(pool.at_index(8) == nullptr);
     CHECK(!pool.owns(nullptr) && !pool.owns(reinterpret_cast<void*>(1)));
-    int foreign = 0;
-    pool.release(reinterpret_cast<Item*>(&foreign));
+    Item foreign{};
+    pool.release(&foreign);
     CHECK(pool.active() == 2);
     pool.release(a);
     pool.release(b);
@@ -272,6 +272,34 @@ static void test_http1_parser_and_builder() {
     }
 }
 
+static void test_http1_validation_boundaries() {
+    const std::string huge = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " +
+        std::to_string((std::numeric_limits<std::size_t>::max)()) + "\r\n\r\n";
+    Http1Parser::IncrementalState st;
+    HttpRequest req;
+    std::size_t used = 0;
+    CHECK(Http1Parser::parse_request(huge, req, used) == ParseResult::Incomplete && used == 0);
+    CHECK(Http1Parser::parse_request_incremental(huge, req, used, st) ==
+          ParseResult::Incomplete && used == 0);
+
+    // Exercise scalar, SSE2 and AVX2 positions, including bytes after a CRLF.
+    for (int n : {0, 10, 11, 12, 26, 27, 28, 60}) {
+        for (int byte : {0, 1, 9, 10, 11, 12, 14, 31, 32, 127, 128, 255}) {
+            const auto expected = (byte == 9 || (byte >= 32 && byte != 127))
+                                    ? ParseResult::Complete : ParseResult::Error;
+            const std::string line = "X-A: " + std::string(n, 'a') + static_cast<char>(byte) + "b\r\n";
+            const std::string wire = "GET / HTTP/1.1\r\nHost: x\r\n" + line + "\r\n";
+            CHECK(Http1Parser::parse_request(wire, req, used) == expected);
+            Http1Parser::IncrementalState state;
+            CHECK(Http1Parser::parse_request_incremental(wire, req, used, state) == expected);
+            HttpResponseView resp;
+            CHECK(Http1Parser::parse_response("HTTP/1.1 200 OK\r\n" + line + "\r\n", resp, used) == expected);
+        }
+    }
+    constexpr std::string_view punct = "GET / HTTP/1.1\r\nHost: x\r\n!#$%&'*+-.^_`|~: ok\r\n\r\n";
+    CHECK(Http1Parser::parse_request(punct, req, used) == ParseResult::Complete);
+}
+
 static void test_http2_and_hpack() {
     std::uint8_t buf[512];
     h2::Settings settings;
@@ -389,6 +417,122 @@ static void test_h2_limits_and_receive_windows() {
         });
         CHECK(!srv.feed(wire.data(), wire.size()));
         CHECK(srv.closed());
+    }
+}
+
+static void test_h2_upload_and_trailers() {
+    using namespace h2;
+    auto transfer = [](Session& from, Session& to) {
+        if (!from.out_size()) return;
+        CHECK(to.feed(from.out_data(), from.out_size()));
+        from.consume_out(from.out_size());
+    };
+    {
+        Settings settings;
+        settings.enable_push = 1;
+        std::uint8_t frame[64];
+        auto n = write_settings_frame(frame, sizeof(frame), settings, false);
+        Session client(Session::Role::Client);
+        CHECK(n != 0 && !client.feed(frame, n) && client.closed());
+        Session server(Session::Role::Server, settings);
+        server.start();
+        CHECK(server.closed() && server.out_size() == 0);
+    }
+    {
+        Settings settings;
+        settings.max_concurrent_streams = 1;
+        settings.initial_window_size = 0;
+        Session client(Session::Role::Client);
+        Session server(Session::Role::Server, settings);
+        client.start();
+        server.start();
+        transfer(client, server);
+        transfer(server, client);
+        transfer(client, server);
+        CHECK(!client.closed() && client.peer_settings().initial_window_size == 0);
+        CHECK(client.send_request(HttpMethod::POST, "x", "/", "https", "12345") == 1);
+        CHECK(client.send_request(HttpMethod::GET, "x", "/") == 0);
+        FrameHeader header;
+        CHECK(parse_frame_header(client.out_data(), client.out_size(), header));
+        CHECK(header.type == FrameType::Headers && client.out_size() == 9 + header.length);
+        client.consume_out(client.out_size());
+        std::uint8_t wire[64];
+        settings.initial_window_size = 2;
+        auto n = write_settings_frame(wire, sizeof(wire), settings, false);
+        CHECK(client.feed(wire, n));
+        CHECK(client.out_size() == 9 + 9 + 2); // SETTINGS ACK and two allowed bytes
+        if (client.out_size() == 20) {
+            CHECK(parse_frame_header(client.out_data() + 9, 11, header));
+            CHECK(header.type == FrameType::Data && header.length == 2 && !(header.flags & kFlagEndStream));
+            CHECK(std::memcmp(client.out_data() + 18, "12", 2) == 0);
+        }
+        client.consume_out(client.out_size());
+        n = write_window_update(wire, sizeof(wire), 1, 3);
+        CHECK(client.feed(wire, n));
+        CHECK(client.out_size() == 12 && client.active_streams() == 1);
+        if (client.out_size() == 12) {
+            CHECK(parse_frame_header(client.out_data(), 12, header) && (header.flags & kFlagEndStream));
+            CHECK(std::memcmp(client.out_data() + 9, "345", 3) == 0);
+        }
+        n = write_rst_stream(wire, sizeof(wire), 1, ErrorCode::Cancel);
+        CHECK(client.feed(wire, n) && client.active_streams() == 0);
+        CHECK(client.send_request(HttpMethod::GET, "x", "/") == 3);
+    }
+    {
+        // A large upload crosses the connection window even when the stream
+        // window alone would permit the full request.
+        Settings local;
+        local.initial_window_size = 100000;
+        Session client(Session::Role::Client);
+        Session server(Session::Role::Server, local);
+        client.start();
+        server.start();
+        transfer(client, server);
+        transfer(server, client);
+        transfer(client, server);
+        const std::string body(70000, 'x');
+        int delivered = 0;
+        server.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
+            CHECK(req.body == body);
+            ++delivered;
+            res.text("ok");
+        });
+        CHECK(client.send_request(HttpMethod::POST, "x", "/upload", "https", body) == 1);
+        transfer(client, server);
+        CHECK(delivered == 0);
+        transfer(server, client);
+        transfer(client, server);
+        CHECK(delivered == 1);
+        transfer(server, client);
+        CHECK(client.active_streams() == 0 && server.active_streams() == 0);
+    }
+    {
+        Session client(Session::Role::Client);
+        Session server(Session::Role::Server);
+        client.start();
+        transfer(client, server);
+        const std::string value(512, 't');
+        int requests = 0;
+        server.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
+            CHECK(req.target == "/orders?id=42" && req.path == "/orders" && req.query == "id=42");
+            CHECK(req.get_header("x-initial") == "one");
+            CHECK(req.get_header("x-trailer") == value);
+            ++requests;
+            res.text("ok");
+        });
+        HpackCodec enc;
+        auto send = [&](const Header* fields, std::size_t count, bool last) {
+            std::uint8_t block[1024], wire[1100];
+            auto len = enc.encode(fields, count, block, sizeof(block));
+            auto n = write_headers_frame(wire, sizeof(wire), 1, block, len, true, last);
+            CHECK(len && n && server.feed(wire, n));
+        };
+        const Header initial[] = {{":method","POST"}, {":scheme","https"}, {":authority","x"},
+                                  {":path","/orders?id=42"}, {"x-initial","one"}};
+        const Header trailers[] = {{"x-trailer",value}};
+        send(initial, 5, false);
+        send(trailers, 1, true);
+        CHECK(requests == 1);
     }
 }
 
@@ -1472,7 +1616,9 @@ int main() {
     test_udp_empty_datagrams();
     test_http_header_size_one_read();
     test_http1_parser_and_builder();
+    test_http1_validation_boundaries();
     test_http2_and_hpack();
+    test_h2_upload_and_trailers();
     test_h2_limits_and_receive_windows();
     test_h2_session();
     test_h2_continuation_and_flow();

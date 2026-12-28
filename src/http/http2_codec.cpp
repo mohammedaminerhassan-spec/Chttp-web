@@ -160,7 +160,7 @@ bool decode_int(const std::uint8_t* src, std::size_t len, std::size_t& pos,
 
 std::size_t encode_str_raw(std::uint8_t* dst, std::size_t cap, std::string_view sv) noexcept {
     const std::size_t n = encode_int(dst, cap, sv.size(), 7, 0x00);
-    if (n == 0 || n + sv.size() > cap) return 0;
+    if (n == 0 || sv.size() > cap - n) return 0;
     if (!sv.empty()) std::memcpy(dst + n, sv.data(), sv.size());
     return n + sv.size();
 }
@@ -420,6 +420,7 @@ int HpackCodec::find_static_name(std::string_view name) const noexcept {
 
 std::size_t HpackCodec::encode(const Header* headers, std::size_t count,
                                std::uint8_t* dst, std::size_t cap) noexcept {
+    if (!headers || !dst) return 0;
     std::size_t pos = 0;
     for (std::size_t i = 0; i < count; ++i) {
         const std::string_view name = headers[i].name;
@@ -605,7 +606,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             // Dynamic Table Size Update (RFC 7541 §6.3: MUST NOT exceed peer-advertised limit)
             std::size_t new_size = 0;
             if (!decode_int(src, len, pos, 5, new_size)) return false;
-            if (new_size > max_table_limit_) return false;
+            if (out_headers.size() != 0 || new_size > max_table_limit_) return false;
             set_max_table_bytes(new_size);
         } else {
             // Literal Header Field without Indexing / Never Indexed
@@ -629,6 +630,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                 name_stash = true;
             }
             if (!decode_str_offset(val, voff, vlen)) return false;
+            if (name_stash) name = std::string_view(scratch_out.data() + noff, nlen);
             if (!account_header(name, val)) return false;
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;

@@ -75,12 +75,12 @@ jobs:
             echo "==> Building static musl binary directly with zig c++ (x86_64-linux-musl)"
             mkdir -p benchmarks/arena/chttp/build /tmp/chttp_musl
             rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
-            COMMON_FLAGS="-O3 -march=x86-64-v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
+            COMMON_FLAGS="-O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
             CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
             if (
               set -e
-              zig cc -target x86_64-linux-musl -O3 -march=x86-64-v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
-              zig c++ -target x86_64-linux-musl -std=c++20 -O3 -mavx512f -mavx512bw -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
+              zig cc -target x86_64-linux-musl -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
+              zig c++ -target x86_64-linux-musl -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
               for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
                 obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
                 zig c++ -target x86_64-linux-musl ${CXX_FLAGS} -c "$f" -o "$obj"

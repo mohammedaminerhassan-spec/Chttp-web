@@ -89,7 +89,7 @@ private:
         std::string scratch;
         std::string body;
         std::string hpack_frag;    // HEADERS + CONTINUATION accumulation
-        std::string hdr_store;     // preserved first-block headers when trailers arrive
+        std::string hdr_store;     // separate HPACK storage for trailing fields
         std::string pending_body;  // flow-control queued remainder
         std::size_t pending_off = 0;
         bool        has_pending = false;
@@ -115,6 +115,9 @@ private:
     // exceeds the peer's max frame size.
     void append_headers_block(std::uint32_t stream_id, const std::uint8_t* block,
                               std::size_t len, bool end_stream) noexcept;
+    std::size_t emit_data(std::uint32_t id, std::int32_t& window, std::string_view body) noexcept;
+    bool send_body(std::uint32_t id, StreamBuffer* sb, std::string_view body) noexcept;
+    void flush_pending() noexcept;
     // Send queued DATA for a stream; returns true when fully sent (END_STREAM emitted).
     bool flush_pending_stream(std::uint32_t stream_id, StreamBuffer* sb) noexcept;
 
