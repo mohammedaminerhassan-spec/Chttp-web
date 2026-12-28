@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace chttp {
 
@@ -32,9 +33,10 @@ public:
     static constexpr std::size_t kWheelMask  = kWheelSlots - 1;
 
     explicit TimerWheel(std::uint64_t tick_ms = 100, std::size_t max_timers = 16384) noexcept
-        : tick_ms_(tick_ms)
+        : tick_ms_(tick_ms == 0 ? 1 : tick_ms)
         , current_tick_(0)
         , last_now_ms_(0)
+        , initialized_(false)
         , pool_(max_timers) {
         for (std::size_t i = 0; i < kWheelSlots; ++i) {
             buckets_[i] = nullptr;
@@ -43,14 +45,23 @@ public:
 
     [[nodiscard]] CHTTP_FORCE_INLINE TimerNode* schedule(std::uint64_t delay_ms, Callback cb, void* user_data,
                                                          std::uint64_t now_ms) noexcept {
+        // Align the wheel cursor with the caller's clock before inserting.
+        if (!initialized_) {
+            last_now_ms_ = now_ms;
+            initialized_ = true;
+        } else if (now_ms > last_now_ms_) {
+            (void)tick(now_ms);
+        }
+
         TimerNode* node = pool_.acquire();
         if (CHTTP_UNLIKELY(!node)) return nullptr;
 
-        if (last_now_ms_ == 0) last_now_ms_ = now_ms;
-        std::uint64_t ticks = (delay_ms + tick_ms_ - 1) / tick_ms_;
+        std::uint64_t ticks = delay_ms / tick_ms_ + (delay_ms % tick_ms_ != 0);
         if (ticks == 0) ticks = 1;
 
-        node->expire_ms = now_ms + delay_ms;
+        node->expire_ms = delay_ms > (std::numeric_limits<std::uint64_t>::max)() - now_ms
+                              ? (std::numeric_limits<std::uint64_t>::max)()
+                              : now_ms + delay_ms;
         node->slot      = static_cast<std::uint16_t>((current_tick_ + ticks) & kWheelMask);
         node->cb        = cb;
         node->user_data = user_data;
@@ -68,8 +79,9 @@ public:
 
     // Advance wheel and fire all expired callbacks (safe against re-entrant cancel)
     std::size_t tick(std::uint64_t now_ms) noexcept {
-        if (last_now_ms_ == 0) {
+        if (!initialized_) {
             last_now_ms_ = now_ms;
+            initialized_ = true;
             return 0;
         }
         if (now_ms <= last_now_ms_) return 0;
@@ -107,7 +119,7 @@ public:
                     // Not yet expired (visited early or long timer beyond wheel span):
                     // re-insert by remaining ticks.
                     const std::uint64_t remain_ms = cur->expire_ms - now_ms;
-                    std::uint64_t rticks = (remain_ms + tick_ms_ - 1) / tick_ms_;
+                    std::uint64_t rticks = remain_ms / tick_ms_ + (remain_ms % tick_ms_ != 0);
                     if (rticks == 0) rticks = 1;
                     cur->slot = static_cast<std::uint16_t>((current_tick_ + rticks) & kWheelMask);
                     link(cur);
@@ -118,7 +130,7 @@ public:
     }
 
     [[nodiscard]] CHTTP_FORCE_INLINE bool needs_tick(std::uint64_t now_ms) const noexcept {
-        return last_now_ms_ == 0 || (now_ms > last_now_ms_ && (now_ms - last_now_ms_) >= tick_ms_);
+        return !initialized_ || (now_ms > last_now_ms_ && (now_ms - last_now_ms_) >= tick_ms_);
     }
 
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t active_timers() const noexcept { return pool_.active(); }
@@ -149,6 +161,7 @@ private:
     std::uint64_t                              tick_ms_;
     std::uint64_t                              current_tick_;
     std::uint64_t                              last_now_ms_;
+    bool                                       initialized_;
     TimerNode*                                 firing_list_ = nullptr;
     TimerNode*                                 buckets_[kWheelSlots]{};
     ObjectPool<TimerNode, alignof(TimerNode)>  pool_;
