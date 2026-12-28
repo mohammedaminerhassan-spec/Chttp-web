@@ -23,13 +23,13 @@ class Http1Builder {
 public:
     Http1Builder(char* dst, std::size_t cap) noexcept : dst_(dst), cap_(cap), pos_(0) {}
 
-    CHTTP_FORCE_INLINE void reset() noexcept { pos_ = 0; }
+    CHTTP_FORCE_INLINE void reset() noexcept { pos_ = 0; overflow_ = false; }
     [[nodiscard]] CHTTP_FORCE_INLINE bool overflow() const noexcept { return overflow_; }
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t size() const noexcept { return pos_; }
     [[nodiscard]] CHTTP_FORCE_INLINE std::string_view view() const noexcept { return {dst_, pos_}; }
 
     // GCC >=14 -Wstringop-overflow false positive at the word-copy store
-    // below: the entry check `pos_ + n > cap_` proves dst[0..n) in-bounds,
+    // below: the remaining-capacity check proves dst[0..n) in-bounds,
     // but the analyzer cannot track pos_ across the inlined build_response
     // overflow-flag flow (reports offsets into err_buf in http_server.cpp).
 #if defined(__GNUC__) && !defined(__clang__)
@@ -37,7 +37,8 @@ public:
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
     CHTTP_FORCE_INLINE void write_raw(const char* s, std::size_t n) noexcept {
-        if (CHTTP_UNLIKELY(pos_ + n > cap_)) {
+        if (n == 0) return;
+        if (CHTTP_UNLIKELY(!dst_ || !s || pos_ > cap_ || n > cap_ - pos_)) {
             overflow_ = true;
             return;
         }
@@ -67,7 +68,11 @@ public:
 
     CHTTP_FORCE_INLINE void write_uint(std::size_t v) noexcept {
         if (CHTTP_LIKELY(v < 100)) {
-            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            const std::size_t digits = v < 10 ? 1 : 2;
+            if (CHTTP_UNLIKELY(!dst_ || pos_ > cap_ || digits > cap_ - pos_)) {
+                overflow_ = true;
+                return;
+            }
             if (v < 10) {
                 dst_[pos_++] = static_cast<char>('0' + v);
             } else {
@@ -77,7 +82,7 @@ public:
             }
             return;
         }
-        if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) {
+        if (CHTTP_UNLIKELY(!dst_ || pos_ > cap_)) {
             overflow_ = true;
             return;
         }
@@ -106,7 +111,10 @@ public:
                                                        std::optional<std::size_t> content_length_override = std::nullopt,
                                                        bool send_date = true) noexcept {
         reset();
-        overflow_ = false;
+        if ((extra_count > 0 && !extra) || status_code < 100 || status_code > 999) {
+            overflow_ = true;
+            return {};
+        }
 
         // Fast-path for 200 OK (95%+ of traffic) — fused prefix write.
         // No (optional) Server header and no redundant keep-alive header on
@@ -167,7 +175,10 @@ public:
                                                       const Header* extra = nullptr,
                                                       std::size_t extra_count = 0) noexcept {
         reset();
-        overflow_ = false;
+        if (extra_count > 0 && !extra) {
+            overflow_ = true;
+            return {};
+        }
 
         write_raw(method_to_string(method));
         write_raw(" ", 1);
