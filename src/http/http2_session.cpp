@@ -2,8 +2,22 @@
 
 #include <charconv>
 #include <cstring>
+#include <limits>
+#include <algorithm>
 
 namespace chttp::h2 {
+
+namespace {
+
+[[nodiscard]] std::size_t max_compressed_header_block(const Settings& settings) noexcept {
+    constexpr std::size_t kCompressionSlack = 4096;
+    const std::size_t base = settings.max_header_list_size;
+    return base > (std::numeric_limits<std::size_t>::max)() - kCompressionSlack
+               ? (std::numeric_limits<std::size_t>::max)()
+               : base + kCompressionSlack;
+}
+
+} // namespace
 
 Session::Session(Role role, Settings local) noexcept
     : role_(role)
@@ -11,7 +25,15 @@ Session::Session(Role role, Settings local) noexcept
     , hpack_enc_(local.header_table_size)
     , hpack_dec_(local.header_table_size) {
     hpack_dec_.set_max_header_list_size(local.max_header_list_size);
-    conn_recv_window_ = static_cast<std::int32_t>(local.initial_window_size);
+    // The connection-level receive window always starts at 65,535 bytes.
+    // SETTINGS_INITIAL_WINDOW_SIZE changes stream windows only.
+    conn_recv_window_ = 65535;
+    if (local.initial_window_size > 0x7FFFFFFFu ||
+        local.max_frame_size < 16384u || local.max_frame_size > 0xFFFFFFu ||
+        local.enable_push > 1u) {
+        closed_ = true;
+        return;
+    }
     if (role_ == Role::Server) {
         next_stream_id_ = 2;
     } else {
@@ -35,6 +57,7 @@ Session::StreamBuffer* Session::acquire_stream() noexcept {
         if (!sb) return nullptr;
     }
     sb->meta = Stream{};
+    sb->meta.recv_window = static_cast<std::int32_t>(local_settings_.initial_window_size);
     sb->req.reset();
     sb->scratch.clear();
     sb->body.clear();
@@ -106,6 +129,7 @@ void Session::start() noexcept {
 
 bool Session::feed(const std::uint8_t* data, std::size_t len) noexcept {
     if (closed_) return false;
+    if (len > 0 && !data) return false;
     if (len > 0) {
         in_buf_.insert(in_buf_.end(), data, data + len);
     }
@@ -181,6 +205,13 @@ void Session::handle_frame(const FrameHeader& hdr, const std::uint8_t* payload) 
                 return;
             }
             StreamBuffer* sb = it->second;
+            const std::size_t block_limit = max_compressed_header_block(local_settings_);
+            if (sb->hpack_frag.size() > block_limit ||
+                hdr.length > block_limit - sb->hpack_frag.size()) {
+                send_goaway(ErrorCode::EnhanceYourCalm);
+                closed_ = true;
+                return;
+            }
             sb->hpack_frag.append(reinterpret_cast<const char*>(payload), hdr.length);
             if (hdr.flags & kFlagEndHeaders) {
                 expect_continuation_sid_ = 0;
@@ -201,7 +232,13 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
         closed_ = true;
         return;
     }
-    if (hdr.flags & kFlagAck) return;
+    if (hdr.flags & kFlagAck) {
+        if (hdr.length != 0) {
+            send_goaway(ErrorCode::FrameSizeError);
+            closed_ = true;
+        }
+        return;
+    }
     if (hdr.length % 6 != 0) {
         send_goaway(ErrorCode::FrameSizeError);
         closed_ = true;
@@ -215,8 +252,20 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
             (static_cast<std::uint32_t>(payload[i + 4]) << 8)  |
              static_cast<std::uint32_t>(payload[i + 5]);
         switch (id) {
-            case 0x1: peer_settings_.header_table_size = val; hpack_enc_.set_max_table_bytes(val); break;
-            case 0x2: peer_settings_.enable_push = val; break;
+            case 0x1:
+                peer_settings_.header_table_size = val;
+                // Keep per-session encoder memory bounded even if the peer
+                // advertises an unusually large dynamic table allowance.
+                hpack_enc_.set_max_table_bytes(std::min<std::uint32_t>(val, kH2HeaderTableSize));
+                break;
+            case 0x2:
+                if (val > 1u || role_ == Role::Server) {
+                    send_goaway(ErrorCode::ProtocolError);
+                    closed_ = true;
+                    return;
+                }
+                peer_settings_.enable_push = val;
+                break;
             case 0x3: peer_settings_.max_concurrent_streams = val; break;
             case 0x4: {
                 if (val > 0x7FFFFFFFu) {
@@ -231,7 +280,8 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
                 for (auto& kv : streams_) {
                     StreamBuffer* sb = kv.second;
                     const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + delta;
-                    if (next > 0x7FFFFFFFLL) {
+                    if (next > 0x7FFFFFFFLL ||
+                        next < (std::numeric_limits<std::int32_t>::min)()) {
                         send_goaway(ErrorCode::FlowControlError);
                         closed_ = true;
                         return;
@@ -318,6 +368,11 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
     if (hdr.stream_id > last_stream_id_) last_stream_id_ = hdr.stream_id;
 
     sb->hpack_frag.clear();
+    if (block_len > max_compressed_header_block(local_settings_)) {
+        send_goaway(ErrorCode::EnhanceYourCalm);
+        closed_ = true;
+        return;
+    }
     sb->hpack_frag.append(reinterpret_cast<const char*>(block), block_len);
     sb->headers_done = (hdr.flags & kFlagEndHeaders) != 0;
     if (!sb->headers_done) {
@@ -711,6 +766,7 @@ bool Session::send_response(std::uint32_t stream_id, int status_code,
 std::uint32_t Session::send_request(HttpMethod method, std::string_view authority,
                                     std::string_view path, std::string_view scheme,
                                     std::string_view body, std::string_view content_type) noexcept {
+    if (closed_ || next_stream_id_ == 0 || next_stream_id_ > 0x7FFFFFFDu) return 0;
     const std::uint32_t sid = next_stream_id_;
     next_stream_id_ += 2;
 
