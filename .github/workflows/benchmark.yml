@@ -2,7 +2,7 @@ name: Benchmark Arena
 
 on:
   push:
-    branches: [ main, master, max-perf ]
+    branches: [ main, master, max-perf, 'codex/**' ]
   workflow_dispatch:
     inputs:
       duration:
