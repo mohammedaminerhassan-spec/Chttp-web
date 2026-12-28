@@ -1005,6 +1005,29 @@ static void test_static_files_and_middleware() {
     { std::ofstream out(base / "static" / "sub" / "page.html", std::ios::binary); out << "<h1>hi</h1>"; }
     { std::ofstream out(base / "secret.txt", std::ios::binary); out << "TOP-SECRET"; }
 
+    // Two independent static roots may contain the same relative path.
+    // Their per-thread mmap caches must never return the other root's file.
+    fs::create_directories(base / "root-a", ec);
+    fs::create_directories(base / "root-b", ec);
+    { std::ofstream out(base / "root-a" / "shared.txt", std::ios::binary); out << "from-root-a"; }
+    { std::ofstream out(base / "root-b" / "shared.txt", std::ios::binary); out << "from-root-b"; }
+    Router cache_router;
+    cache_router.serve_static("/a", (base / "root-a").string());
+    cache_router.serve_static("/b", (base / "root-b").string());
+    auto read_static = [&](std::string_view path) {
+        HttpRequest request;
+        request.method = HttpMethod::GET;
+        request.path = path;
+        RouteParamList params;
+        const RouteEntry* entry = cache_router.match_entry(HttpMethod::GET, path, params);
+        request.params = params;
+        Response response;
+        cache_router.dispatch(entry, request, response);
+        return std::string(response.body());
+    };
+    CHECK(read_static("/a/shared.txt") == "from-root-a");
+    CHECK(read_static("/b/shared.txt") == "from-root-b");
+
     ServerConfig cfg;
     cfg.host = "127.0.0.1";
     cfg.port = 0;
