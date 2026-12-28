@@ -87,6 +87,18 @@ static void test_ring_and_spsc() {
     std::string_view msg = "Hello, Chttp Zero-Copy RingBuffer!";
     CHECK(rb.write(msg) == msg.size());
     CHECK(rb.readable() == msg.size());
+    const std::size_t before_invalid_commit = rb.readable();
+    rb.commit_write(rb.writable() + 1);
+    CHECK(rb.readable() == before_invalid_commit);
+    CHECK(rb.write(nullptr, 1) == 0);
+    CHECK(rb.read(nullptr, 1) == 0);
+    rb.consume(rb.readable() + 1);
+    CHECK(rb.readable() == before_invalid_commit);
+
+    RingBuffer invalid_ring((std::numeric_limits<std::size_t>::max)());
+    CHECK(invalid_ring.capacity() == 0);
+    CHECK(invalid_ring.writable() == 0);
+    CHECK(invalid_ring.write("x", 1) == 0);
 
     char out[64]{};
     CHECK(rb.read(out, 10) == 10);
@@ -106,6 +118,18 @@ static void test_ring_and_spsc() {
         CHECK(q.pop(v) && v == i);
     }
     CHECK(q.empty());
+
+    struct alignas(64) OverAlignedValue { std::uint64_t value = 0; };
+    SmallVector<OverAlignedValue, 1> over_aligned;
+    over_aligned.emplace_back().value = 11;
+    over_aligned.emplace_back().value = 22; // forces heap growth
+    CHECK(reinterpret_cast<std::uintptr_t>(over_aligned.data()) % alignof(OverAlignedValue) == 0);
+    CHECK(over_aligned[0].value == 11 && over_aligned[1].value == 22);
+
+    SmallVector<char, 1> chars;
+    chars.push_back('a');
+    chars.push_back('b');
+    CHECK(chars.size() == 2 && chars[0] == 'a' && chars[1] == 'b');
 }
 
 static void test_http1_parser_and_builder() {
