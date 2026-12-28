@@ -288,11 +288,14 @@ void write_frame_header(std::uint8_t out[9], const FrameHeader& hdr) noexcept {
 }
 
 std::size_t write_settings_frame(std::uint8_t* dst, std::size_t cap, const Settings& s, bool ack) noexcept {
+    if (!dst) return 0;
     if (ack) {
         if (cap < 9) return 0;
         write_frame_header(dst, {0, FrameType::Settings, kFlagAck, 0});
         return 9;
     }
+    if (s.enable_push > 1 || s.initial_window_size > 0x7FFFFFFFu ||
+        s.max_frame_size < 16384u || s.max_frame_size > 0xFFFFFFu) return 0;
     constexpr std::size_t kPayload = 5 * 6;
     if (cap < 9 + kPayload) return 0;
     write_frame_header(dst, {static_cast<std::uint32_t>(kPayload), FrameType::Settings, kFlagNone, 0});
@@ -311,28 +314,28 @@ std::size_t write_settings_frame(std::uint8_t* dst, std::size_t cap, const Setti
 }
 
 std::size_t write_ping_frame(std::uint8_t* dst, std::size_t cap, const std::uint8_t opaque[8], bool ack) noexcept {
-    if (cap < 17) return 0;
+    if (!dst || !opaque || cap < 17) return 0;
     write_frame_header(dst, {8, FrameType::Ping, ack ? kFlagAck : kFlagNone, 0});
     std::memcpy(dst + 9, opaque, 8);
     return 17;
 }
 
 std::size_t write_window_update(std::uint8_t* dst, std::size_t cap, std::uint32_t stream_id, std::uint32_t inc) noexcept {
-    if (cap < 13) return 0;
+    if (!dst || cap < 13 || inc == 0 || inc > 0x7FFFFFFFu || stream_id > 0x7FFFFFFFu) return 0;
     write_frame_header(dst, {4, FrameType::WindowUpdate, kFlagNone, stream_id});
-    write_u32_be(dst + 9, inc & 0x7FFFFFFFu);
+    write_u32_be(dst + 9, inc);
     return 13;
 }
 
 std::size_t write_rst_stream(std::uint8_t* dst, std::size_t cap, std::uint32_t stream_id, ErrorCode code) noexcept {
-    if (cap < 13) return 0;
+    if (!dst || cap < 13 || stream_id == 0 || stream_id > 0x7FFFFFFFu) return 0;
     write_frame_header(dst, {4, FrameType::RstStream, kFlagNone, stream_id});
     write_u32_be(dst + 9, static_cast<std::uint32_t>(code));
     return 13;
 }
 
 std::size_t write_goaway(std::uint8_t* dst, std::size_t cap, std::uint32_t last_stream_id, ErrorCode code) noexcept {
-    if (cap < 17) return 0;
+    if (!dst || cap < 17 || last_stream_id > 0x7FFFFFFFu) return 0;
     write_frame_header(dst, {8, FrameType::GoAway, kFlagNone, 0});
     write_u32_be(dst + 9, last_stream_id & 0x7FFFFFFFu);
     write_u32_be(dst + 13, static_cast<std::uint32_t>(code));
@@ -341,7 +344,9 @@ std::size_t write_goaway(std::uint8_t* dst, std::size_t cap, std::uint32_t last_
 
 std::size_t write_data_frame(std::uint8_t* dst, std::size_t cap, std::uint32_t stream_id,
                              const std::uint8_t* payload, std::size_t payload_len, bool end_stream) noexcept {
-    if (cap < 9 + payload_len) return 0;
+    if (!dst || stream_id == 0 || stream_id > 0x7FFFFFFFu ||
+        payload_len > 0xFFFFFFu || cap < 9 || payload_len > cap - 9 ||
+        (payload_len > 0 && !payload)) return 0;
     write_frame_header(dst, {static_cast<std::uint32_t>(payload_len), FrameType::Data,
                              end_stream ? kFlagEndStream : kFlagNone, stream_id});
     if (payload_len > 0) std::memcpy(dst + 9, payload, payload_len);
@@ -351,7 +356,9 @@ std::size_t write_data_frame(std::uint8_t* dst, std::size_t cap, std::uint32_t s
 std::size_t write_headers_frame(std::uint8_t* dst, std::size_t cap, std::uint32_t stream_id,
                                 const std::uint8_t* hpack_block, std::size_t hpack_len,
                                 bool end_headers, bool end_stream) noexcept {
-    if (cap < 9 + hpack_len) return 0;
+    if (!dst || stream_id == 0 || stream_id > 0x7FFFFFFFu ||
+        hpack_len > 0xFFFFFFu || cap < 9 || hpack_len > cap - 9 ||
+        (hpack_len > 0 && !hpack_block)) return 0;
     std::uint8_t flags = 0;
     if (end_headers) flags |= kFlagEndHeaders;
     if (end_stream)  flags |= kFlagEndStream;
