@@ -34,6 +34,13 @@ CHTTP_FORCE_INLINE bool has_invalid_header_name_char(std::string_view name) noex
     return false;
 }
 
+CHTTP_FORCE_INLINE bool valid_request_line(std::string_view line) noexcept {
+    for (unsigned char c : line) {
+        if (c < 0x20 || c == 0x7F) return false;
+    }
+    return true;
+}
+
 CHTTP_FORCE_INLINE bool is_host_colon(const char* p) noexcept {
     if constexpr (std::endian::native == std::endian::little) {
         std::uint32_t w = 0;
@@ -265,7 +272,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 const bool is10 = !is11 && ((std::endian::native == std::endian::little)
                                       ? (ver_len == 8 && ver_word == 0x302E312F50545448ULL) // "HTTP/1.0"
                                       : (ver_len == 8 && std::memcmp(data + ver_off, "HTTP/1.0", 8) == 0));
-                if (CHTTP_LIKELY(m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10))) {
+                if (CHTTP_LIKELY(valid_request_line({data, cr_pos}) && m != HttpMethod::UNKNOWN && target_len > 0 && target_len <= kMaxUriLength && (is11 || is10))) {
                     out.method = m;
                     out.target = {data + sp1_pos + 1, target_len};
                     const int q_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, _mm256_set1_epi8('?')));
@@ -300,6 +307,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         }
         if (CHTTP_UNLIKELY(line_end + 1 >= end)) return ParseResult::Incomplete;
         if (CHTTP_UNLIKELY(line_end[1] != '\n')) return ParseResult::Error;
+        if (CHTTP_UNLIKELY(!valid_request_line({data, static_cast<std::size_t>(line_end - data)}))) return ParseResult::Error;
 
         const char* sp1 = find_char_fast(data, line_end, ' ');
         if (CHTTP_UNLIKELY(!sp1)) return ParseResult::Error;
@@ -494,6 +502,7 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
         }
         if (CHTTP_UNLIKELY(line_end + 1 >= end)) return ParseResult::Incomplete;
         if (CHTTP_UNLIKELY(line_end[1] != '\n')) return ParseResult::Error;
+        if (CHTTP_UNLIKELY(!valid_request_line({data, static_cast<std::size_t>(line_end - data)}))) return ParseResult::Error;
 
         const char* sp1 = find_char_fast(data, line_end, ' ');
         if (CHTTP_UNLIKELY(!sp1)) return ParseResult::Error;
@@ -823,16 +832,36 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
         pos += line_len + 2;
 
         if (chunk_size == 0) {
-            // Skip optional RFC 9112 trailing header fields until empty CRLF line.
+            // Validate trailer syntax before discarding it. Invalid trailer
+            // fields must not be silently accepted as a valid message end.
+            std::size_t trailer_count = 0;
             for (;;) {
                 if (src.size() - pos < 2) return ParseResult::Incomplete;
                 if (src[pos] == '\r' && src[pos + 1] == '\n') {
                     out_consumed = pos + 2;
                     return ParseResult::Complete;
                 }
-                const char* tcr = simd::find_byte(src.data() + pos, src.size() - pos, '\r');
-                if (!tcr || static_cast<std::size_t>((tcr - src.data()) + 1) >= src.size() || tcr[1] != '\n') {
-                    return ParseResult::Incomplete;
+                const char* start = src.data() + pos;
+                const std::size_t remain = src.size() - pos;
+                const char* tcr = simd::find_byte(start, remain, '\r');
+                const char* tlf = simd::find_byte(start, remain, '\n');
+                const char* tnul = simd::find_byte(start, remain, '\0');
+                if ((tlf && (!tcr || tlf < tcr)) || (tnul && (!tcr || tnul < tcr))) {
+                    return ParseResult::Error;
+                }
+                if (!tcr) return ParseResult::Incomplete;
+                if (static_cast<std::size_t>(tcr - src.data()) + 1 >= src.size()) return ParseResult::Incomplete;
+                if (tcr[1] != '\n') return ParseResult::Error;
+
+                const std::string_view line(start, static_cast<std::size_t>(tcr - start));
+                if (line.empty() || line.front() == ' ' || line.front() == '\t' ||
+                    ++trailer_count > kMaxHeaders) return ParseResult::Error;
+                const std::size_t colon = line.find(':');
+                if (colon == std::string_view::npos || colon == 0) return ParseResult::Error;
+                const std::string_view name = line.substr(0, colon);
+                if (has_invalid_header_name_char(name)) return ParseResult::Error;
+                for (unsigned char ch : line.substr(colon + 1)) {
+                    if ((ch < 0x20 && ch != '\t') || ch == 0x7F) return ParseResult::Error;
                 }
                 pos = static_cast<std::size_t>(tcr - src.data()) + 2;
             }
@@ -840,8 +869,10 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
 
         // Overflow-safe bounds checks.
         if (src.size() - pos < 2 || chunk_size > src.size() - pos - 2) return ParseResult::Incomplete;
-        if (chunk_size > dst_cap - out_decoded) return ParseResult::Error;
-        std::memcpy(dst + out_decoded, src.data() + pos, chunk_size);
+        if (out_decoded > dst_cap || chunk_size > dst_cap - out_decoded || (chunk_size > 0 && !dst)) {
+            return ParseResult::Error;
+        }
+        if (chunk_size > 0) std::memcpy(dst + out_decoded, src.data() + pos, chunk_size);
         out_decoded += chunk_size;
         pos += chunk_size;
         if (src[pos] != '\r' || src[pos + 1] != '\n') return ParseResult::Error;
