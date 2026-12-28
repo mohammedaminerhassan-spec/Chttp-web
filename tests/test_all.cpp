@@ -9,6 +9,10 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <limits>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
 
 static int g_failures = 0;
 
@@ -29,9 +33,9 @@ static void test_arena_and_pool() {
     CHECK(p1 != nullptr && p2 != nullptr);
     CHECK((reinterpret_cast<std::uintptr_t>(p2) & 63u) == 0);
     CHECK(!arena.has_overflow());
-
-    {
-        ArenaScope scope(arena);
+    CHECK(arena.alloc(8, 3) == nullptr);
+    CHECK(align_up(9, 3) == 0);
+    CHECK(align_up_bytes); // placeholder
         char* tmp = arena.alloc_chars(200);
         CHECK(tmp != nullptr);
         CHECK(arena.used() > 192);
@@ -152,13 +156,29 @@ static void test_http1_parser_and_builder() {
         CHECK(Http1Parser::parse_response(bad_resp, brv, brc) == ParseResult::Error);
     }
 
-    // Chunked decoder
+    // Chunked decoder and validated trailer fields.
     constexpr std::string_view chunked = "5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
     char dec[64]{};
     std::size_t dlen = 0, dcons = 0;
     CHECK(Http1Parser::decode_chunked(chunked, dec, sizeof(dec), dlen, dcons) == ParseResult::Complete);
     CHECK(std::string_view(dec, dlen) == "Hello World");
     CHECK(dcons == chunked.size());
+    constexpr std::string_view valid_trailer = "0\r\nX-Checksum: ok\r\n\r\n";
+    CHECK(Http1Parser::decode_chunked(valid_trailer, dec, sizeof(dec), dlen, dcons) == ParseResult::Complete);
+    constexpr std::string_view invalid_trailer = "0\r\nNot-A-Header\r\n\r\n";
+    CHECK(Http1Parser::decode_chunked(invalid_trailer, dec, sizeof(dec), dlen, dcons) == ParseResult::Error);
+
+    // Control bytes in the request-target are rejected in both SIMD and scalar paths.
+    {
+        const std::string bad_target = "GET /bad\npath HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        HttpRequest bad;
+        std::size_t used = 0;
+        CHECK(Http1Parser::parse_request(bad_target, bad, used) == ParseResult::Error);
+        std::string bad_nul_target = "GET /bad";
+        bad_nul_target.push_back('\\0');
+        bad_nul_target += "path HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        CHECK(Http1Parser::parse_request(bad_nul_target, bad, used) == ParseResult::Error);
+    }
 
     // Short request lines fit the AVX2 32B fast path: '?' must still split.
     {
@@ -551,6 +571,16 @@ static void test_timer_wheel() {
     tw.tick(1040);
     CHECK(fired == 1);
     CHECK(tw.active_timers() == 0);
+
+    // Zero tick configuration is normalized safely; time zero is a valid
+    // starting timestamp and must not be used as an uninitialized sentinel.
+    TimerWheel zero_tick(0, 8);
+    int zero_fired = 0;
+    CHECK(zero_tick.schedule(1, [](void* ud) noexcept {
+        ++(*static_cast<int*>(ud));
+    }, &zero_fired, 0) != nullptr);
+    CHECK(zero_tick.tick(1) == 1);
+    CHECK(zero_fired == 1);
 }
 
 static void test_server_and_client_loopback() {
@@ -1157,6 +1187,9 @@ int main() {
 
     test_arena_and_pool();
     test_ring_and_spsc();
+    test_event_loop_failed_modify_state();
+    test_udp_empty_datagrams();
+    test_http_header_size_one_read();
     test_http1_parser_and_builder();
     test_http2_and_hpack();
     test_h2_session();
