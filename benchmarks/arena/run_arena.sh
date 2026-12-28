@@ -74,6 +74,24 @@ run_one() {
   local idle_rss
   idle_rss="$(get_rss_kb "${pid}")"
 
+  # Sample the server while requests run; a single post-test RSS read can
+  # miss short-lived allocations and is not a peak measurement.
+  local peak_file="${SCRIPT_DIR}/results/rss_${port}.txt"
+  (
+    peak="${idle_rss:-0}"
+    printf '%s\n' "${peak}" > "${peak_file}"
+    while kill -0 "${pid}" 2>/dev/null; do
+      current="$(get_rss_kb "${pid}" 2>/dev/null || true)"
+      if [[ "${current}" =~ ^[0-9]+$ ]] && (( current > peak )); then
+        peak="${current}"
+        printf '%s\n' "${peak}" > "${peak_file}"
+      fi
+      sleep 0.05
+    done
+    printf '%s\n' "${peak}" > "${peak_file}"
+  ) &
+  local rss_monitor_pid=$!
+
   # Warmup
   wrk -t"${WRK_THREADS}" -c64 -d2s "http://127.0.0.1:${port}/plaintext" >/dev/null 2>&1 || true
 
@@ -97,8 +115,6 @@ run_one() {
   # 3. JSON
   local js_file="${SCRIPT_DIR}/results/js_${port}.txt"
   wrk -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" "http://127.0.0.1:${port}/json" > "${js_file}" 2>&1
-  local peak_rss
-  peak_rss="$(get_rss_kb "${pid}")"
   local js_res js_rps js_lat
   js_res="$(parse_wrk "${js_file}")"
   js_rps="${js_res%%|*}"
@@ -106,6 +122,9 @@ run_one() {
 
   kill "${pid}" 2>/dev/null || true
   wait "${pid}" 2>/dev/null || true
+  wait "${rss_monitor_pid}" 2>/dev/null || true
+  local peak_rss
+  peak_rss="$(cat "${peak_file}" 2>/dev/null || echo "${pt_rss:-${idle_rss:-0}}")"
 
   local idle_mb peak_mb
   idle_mb="$(awk "BEGIN {printf \"%.2f\", ${idle_rss:-0}/1024}")"
@@ -123,7 +142,7 @@ CPU_MODEL="$(lscpu 2>/dev/null | awk -F: '/Model name/ {gsub(/^[ \t]+/, "", $2);
   echo "- **Config**: \`THREADS=${THREADS}\`, \`CONNS=${CONNS}\`, \`DURATION=${DURATION}\`, \`WRK_THREADS=${WRK_THREADS}\`"
   echo "- **Pipelining**: 16 requests/batch via \`wrk\` Lua script"
   echo ""
-  echo "| Framework | Plaintext RPS | Plaintext Avg Latency | Pipelined x16 RPS | JSON RPS | Idle RSS | Peak RSS |"
+  echo "| Framework | Plaintext RPS | Plaintext Avg Latency | Pipelined x16 RPS | JSON RPS | Idle RSS | Sampled Peak RSS |"
   echo "|---|---:|---:|---:|---:|---:|---:|"
 } > "${SUMMARY_FILE}"
 
