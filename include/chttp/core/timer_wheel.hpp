@@ -49,8 +49,6 @@ public:
         if (!initialized_) {
             last_now_ms_ = now_ms;
             initialized_ = true;
-        } else if (now_ms > last_now_ms_) {
-            (void)tick(now_ms);
         }
 
         TimerNode* node = pool_.acquire();
