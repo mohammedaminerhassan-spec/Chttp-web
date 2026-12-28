@@ -2,6 +2,8 @@
 #include "chttp/core/simd.hpp"
 
 #include <cstring>
+#include <limits>
+#include <algorithm>
 
 namespace chttp::h2 {
 
@@ -461,9 +463,37 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                         HeaderList& out_headers, std::string& scratch_out) noexcept {
     out_headers.clear();
     scratch_out.clear();
-    // Reserve upfront and also fix up dynamic string_view slices after loop so
-    // scratch_out reallocation can NEVER leave a dangling string_view!
-    scratch_out.reserve(len * 2 + 16);
+    if (len > 0 && !src) return false;
+
+    // HPACK's header-list size includes the RFC 7541 per-field 32-byte
+    // overhead. Indexed representations must be charged too, not just literal
+    // strings, otherwise repeated indexed fields bypass the configured limit.
+    std::size_t header_list_bytes = 0;
+    auto account_header = [&](std::string_view name, std::string_view value) noexcept {
+        constexpr std::size_t kEntryOverhead = 32;
+        if (name.size() > (std::numeric_limits<std::size_t>::max)() - value.size()) return false;
+        const std::size_t strings_size = name.size() + value.size();
+        if (strings_size > (std::numeric_limits<std::size_t>::max)() - kEntryOverhead) return false;
+        const std::size_t entry_size = strings_size + kEntryOverhead;
+        if (header_list_bytes > max_header_list_size_ ||
+            entry_size > max_header_list_size_ - header_list_bytes) return false;
+        header_list_bytes += entry_size;
+        return true;
+    };
+
+    const std::size_t scratch_limit =
+        max_header_list_size_ > (std::numeric_limits<std::size_t>::max)() / 2
+            ? (std::numeric_limits<std::size_t>::max)()
+            : max_header_list_size_ * 2;
+    const std::size_t reserve_hint =
+        len > ((std::numeric_limits<std::size_t>::max)() - 16) / 2
+            ? scratch_limit
+            : std::min(scratch_limit, len * 2 + 16);
+    try {
+        scratch_out.reserve(reserve_hint);
+    } catch (...) {
+        return false;
+    }
     std::size_t pos = 0;
 
     struct DynFix {
@@ -481,10 +511,10 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
         std::size_t slen = 0;
         if (!decode_int(src, len, pos, 7, slen)) return false;
         if (slen > len - pos) return false;
-        if (scratch_out.size() > max_header_list_size_) return false;
+        if (scratch_out.size() > scratch_limit) return false;
         out_off = scratch_out.size();
         if (!huffman) {
-            if (slen > max_header_list_size_ - scratch_out.size()) return false;
+            if (slen > scratch_limit - scratch_out.size()) return false;
             scratch_out.append(reinterpret_cast<const char*>(src + pos), slen);
             out_len = slen;
         } else {
@@ -514,11 +544,16 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
 
     // Copy dynamic-table slices into scratch_out so subsequent add_dynamic()
     // evictions in the same header block can never leave dangling string_views.
-    auto stash_in_scratch = [&](std::string_view src_sv, std::size_t& out_off, std::size_t& out_len) -> std::string_view {
+    auto stash_in_scratch = [&](std::string_view src_sv, std::size_t& out_off,
+                                std::size_t& out_len, std::string_view& out) -> bool {
+        if (scratch_out.size() > scratch_limit || src_sv.size() > scratch_limit - scratch_out.size()) {
+            return false;
+        }
         out_off = scratch_out.size();
         out_len = src_sv.size();
         scratch_out.append(src_sv.data(), src_sv.size());
-        return std::string_view(scratch_out.data() + out_off, out_len);
+        out = std::string_view(scratch_out.data() + out_off, out_len);
+        return true;
     };
 
     while (pos < len) {
@@ -530,12 +565,14 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             std::string_view name, val;
             bool from_dyn = false;
             if (!lookup_index(idx, name, val, from_dyn)) return false;
+            if (!account_header(name, val)) return false;
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
             if (from_dyn) {
                 std::size_t noff = 0, nlen = 0, voff = 0, vlen = 0;
-                stash_in_scratch(name, noff, nlen);
-                stash_in_scratch(val, voff, vlen);
+                std::string_view name_copy, value_copy;
+                if (!stash_in_scratch(name, noff, nlen, name_copy) ||
+                    !stash_in_scratch(val, voff, vlen, value_copy)) return false;
                 fixes[fix_count++] = {hidx, true, noff, nlen};
                 fixes[fix_count++] = {hidx, false, voff, vlen};
             }
@@ -551,7 +588,9 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                 bool from_dyn = false;
                 if (!lookup_index(idx, name, unused, from_dyn)) return false;
                 if (from_dyn) {
-                    name = stash_in_scratch(name, noff, nlen);
+                    std::string_view name_copy;
+                    if (!stash_in_scratch(name, noff, nlen, name_copy)) return false;
+                    name = name_copy;
                     name_stash = true;
                 }
             } else {
@@ -560,6 +599,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
             }
             if (!decode_str_offset(val, voff, vlen)) return false;
             if (name_stash) name = std::string_view(scratch_out.data() + noff, nlen);
+            if (!account_header(name, val)) return false;
             add_dynamic(name, val);
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
@@ -583,7 +623,9 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                 bool from_dyn = false;
                 if (!lookup_index(idx, name, unused, from_dyn)) return false;
                 if (from_dyn) {
-                    name = stash_in_scratch(name, noff, nlen);
+                    std::string_view name_copy;
+                    if (!stash_in_scratch(name, noff, nlen, name_copy)) return false;
+                    name = name_copy;
                     name_stash = true;
                 }
             } else {
@@ -591,6 +633,7 @@ bool HpackCodec::decode(const std::uint8_t* src, std::size_t len,
                 name_stash = true;
             }
             if (!decode_str_offset(val, voff, vlen)) return false;
+            if (!account_header(name, val)) return false;
             const std::size_t hidx = out_headers.size();
             if (!out_headers.push_back(Header{name, val})) return false;
             if (name_stash) fixes[fix_count++] = {hidx, true, noff, nlen};
