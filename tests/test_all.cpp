@@ -245,6 +245,19 @@ static void test_http2_and_hpack() {
     CHECK(hdr.length == 30);
     CHECK(hdr.stream_id == 0);
 
+    // Frame writers reject lengths that cannot fit in the 24-bit wire field,
+    // invalid stream IDs, null payloads, and zero WINDOW_UPDATE increments.
+    const auto* one_byte = reinterpret_cast<const std::uint8_t*>("x");
+    CHECK(h2::write_data_frame(buf, sizeof(buf), 1, one_byte, 1, true) == 10);
+    CHECK(h2::write_data_frame(buf, sizeof(buf), 1, nullptr, 1, true) == 0);
+    CHECK(h2::write_data_frame(buf, sizeof(buf), 1, one_byte, 0x1000000u, true) == 0);
+    CHECK(h2::write_data_frame(buf, sizeof(buf), 0, one_byte, 1, true) == 0);
+    CHECK(h2::write_headers_frame(buf, sizeof(buf), 0, one_byte, 1, true, true) == 0);
+    CHECK(h2::write_headers_frame(buf, sizeof(buf), 1, nullptr, 1, true, true) == 0);
+    CHECK(h2::write_window_update(buf, sizeof(buf), 0, 0) == 0);
+    CHECK(h2::write_window_update(buf, sizeof(buf), 0, 0x80000000u) == 0);
+    CHECK(h2::write_window_update(buf, sizeof(buf), 0, 1) == 13);
+
     Header hdrs[] = {
         {":status", "200"},
         {"content-type", "application/json"},
@@ -429,6 +442,15 @@ static void test_websocket() {
     std::string msg = "Ultra-fast Chttp WebSocket SIMD masking payload 0123456789ABCDEF!";
     std::size_t enc_len = ws::encode_text(wire, sizeof(wire), msg, true, mask);
     CHECK(enc_len > msg.size());
+
+    // Reject invalid WebSocket output without overflowing size arithmetic or
+    // emitting protocol-invalid control/reserved frames.
+    CHECK(ws::encode_frame(nullptr, sizeof(wire), ws::Opcode::Text, msg.data(), msg.size()) == 0);
+    CHECK(ws::encode_frame(wire, sizeof(wire), ws::Opcode::Text, nullptr, 1) == 0);
+    CHECK(ws::encode_frame(wire, sizeof(wire), ws::Opcode::Ping, msg.data(), 126) == 0);
+    CHECK(ws::encode_frame(wire, sizeof(wire), ws::Opcode::Ping, msg.data(), 1, false) == 0);
+    CHECK(ws::encode_frame(wire, sizeof(wire), static_cast<ws::Opcode>(0x3), msg.data(), msg.size()) == 0);
+    CHECK(ws::encode_frame(wire, sizeof(wire), ws::Opcode::Text, msg.data(), msg.size(), true, true) == 0);
 
     ws::Frame frame;
     std::size_t cons = 0;
