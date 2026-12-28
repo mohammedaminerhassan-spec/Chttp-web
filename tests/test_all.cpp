@@ -983,12 +983,11 @@ static void test_http_header_size_one_read() {
     if (!server.bound_port()) return;
     CHECK(server.start_async());
 
-    TcpSocket client = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000, false);
-    CHECK(client.valid());
-    if (client.valid()) {
+    auto expect_431 = [&](const std::string& request) {
+        TcpSocket client = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000, false);
+        CHECK(client.valid());
+        if (!client.valid()) return;
         client.set_recv_timeout_ms(3000);
-        const std::string request =
-            "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(100, 'a') + "\r\n\r\n";
         std::size_t sent_total = 0;
         while (sent_total < request.size()) {
             std::size_t sent = 0;
@@ -1008,7 +1007,14 @@ static void test_http_header_size_one_read() {
             response.append(reinterpret_cast<const char*>(buf), got);
         }
         CHECK(response.starts_with("HTTP/1.1 431"));
-    }
+    };
+
+    // Fully buffered request: the Complete parser path must enforce the cap.
+    expect_431("GET / HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(100, 'a') + "\r\n\r\n");
+    // Headers complete but the body is deliberately absent: reject now rather
+    // than accepting max_body + max_header_size bytes of oversized headers.
+    expect_431("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nX-Pad: " +
+               std::string(100, 'a') + "\r\n\r\n");
     server.stop();
 }
 
