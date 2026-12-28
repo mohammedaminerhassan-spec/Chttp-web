@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <string>
+#include <climits>
 
 #if defined(CHTTP_ENABLE_TLS)
   #include <openssl/bio.h>
@@ -36,7 +37,6 @@ TlsContext::~TlsContext() noexcept {
 
 bool TlsContext::init_server(std::string_view cert_pem_path, std::string_view key_pem_path,
                              bool enable_alpn_h2) noexcept {
-    role_ = TlsRole::Server;
     SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return false;
 
@@ -61,12 +61,13 @@ bool TlsContext::init_server(std::string_view cert_pem_path, std::string_view ke
         SSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, nullptr);
     }
 
+    if (ctx_) SSL_CTX_free(static_cast<SSL_CTX*>(ctx_));
     ctx_ = ctx;
+    role_ = TlsRole::Server;
     return true;
 }
 
 bool TlsContext::init_client(bool verify_peer, bool enable_alpn_h2) noexcept {
-    role_ = TlsRole::Client;
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return false;
 
@@ -75,17 +76,23 @@ bool TlsContext::init_client(bool verify_peer, bool enable_alpn_h2) noexcept {
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
 
     if (verify_peer) {
-        SSL_CTX_set_default_verify_paths(ctx);
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            SSL_CTX_free(ctx);
+            return false;
+        }
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
     } else {
         SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
     }
 
-    if (enable_alpn_h2) {
-        SSL_CTX_set_alpn_protos(ctx, kAlpnProtos, sizeof(kAlpnProtos));
+    if (enable_alpn_h2 && SSL_CTX_set_alpn_protos(ctx, kAlpnProtos, sizeof(kAlpnProtos)) != 0) {
+        SSL_CTX_free(ctx);
+        return false;
     }
 
+    if (ctx_) SSL_CTX_free(static_cast<SSL_CTX*>(ctx_));
     ctx_ = ctx;
+    role_ = TlsRole::Client;
     return true;
 }
 
@@ -113,13 +120,21 @@ TlsSession::TlsSession(const TlsContext& ctx, std::string_view sni_host) noexcep
         SSL_set_connect_state(ssl);
         if (!sni_host.empty()) {
             std::string host(sni_host);
-            SSL_set_tlsext_host_name(ssl, host.c_str());
+            if (SSL_set_tlsext_host_name(ssl, host.c_str()) != 1) {
+                SSL_free(ssl);
+                return;
+            }
             // Verify certificate hostname / IP against peer when SSL_VERIFY_PEER is active.
             X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
-            if (param) {
-                if (X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) != 1) {
-                    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-                    X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+            if (!param) {
+                SSL_free(ssl);
+                return;
+            }
+            if (X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) != 1) {
+                X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+                if (X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size()) != 1) {
+                    SSL_free(ssl);
+                    return;
                 }
             }
         }
@@ -176,13 +191,13 @@ std::string_view TlsSession::negotiated_alpn() const noexcept {
 }
 
 std::size_t TlsSession::feed_encrypted(const std::uint8_t* data, std::size_t len) noexcept {
-    if (!rbio_ || len == 0) return 0;
+    if (!rbio_ || len == 0 || !data || len > static_cast<std::size_t>(INT_MAX)) return 0;
     const int n = BIO_write(static_cast<BIO*>(rbio_), data, static_cast<int>(len));
     return n > 0 ? static_cast<std::size_t>(n) : 0;
 }
 
 std::size_t TlsSession::drain_encrypted(std::uint8_t* dst, std::size_t cap) noexcept {
-    if (!wbio_ || cap == 0) return 0;
+    if (!wbio_ || cap == 0 || !dst || cap > static_cast<std::size_t>(INT_MAX)) return 0;
     const int n = BIO_read(static_cast<BIO*>(wbio_), dst, static_cast<int>(cap));
     return n > 0 ? static_cast<std::size_t>(n) : 0;
 }
@@ -212,7 +227,7 @@ TlsStatus TlsSession::do_handshake() noexcept {
 
 TlsStatus TlsSession::read(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
     out_read = 0;
-    if (!ssl_) return TlsStatus::Error;
+    if (!ssl_ || !dst || cap == 0 || cap > static_cast<std::size_t>(INT_MAX)) return TlsStatus::Error;
     auto* ssl = static_cast<SSL*>(ssl_);
     const int n = SSL_read(ssl, dst, static_cast<int>(cap));
     if (n > 0) {
@@ -229,7 +244,8 @@ TlsStatus TlsSession::read(std::uint8_t* dst, std::size_t cap, std::size_t& out_
 
 TlsStatus TlsSession::write(const std::uint8_t* src, std::size_t len, std::size_t& out_written) noexcept {
     out_written = 0;
-    if (!ssl_) return TlsStatus::Error;
+    if (!ssl_ || (len > 0 && !src) || len > static_cast<std::size_t>(INT_MAX)) return TlsStatus::Error;
+    if (len == 0) return TlsStatus::Ok;
     auto* ssl = static_cast<SSL*>(ssl_);
     const int n = SSL_write(ssl, src, static_cast<int>(len));
     if (n > 0) {
