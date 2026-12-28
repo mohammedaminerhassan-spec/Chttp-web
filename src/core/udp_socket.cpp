@@ -95,14 +95,13 @@ IoResult UdpSocket::recv_from(UdpEndpoint& from, std::uint8_t* dst, std::size_t 
     sockaddr_storage ss{};
     socklen_t slen = sizeof(ss);
     const ssize_t n = ::recvfrom(fd_, dst, cap, 0, reinterpret_cast<sockaddr*>(&ss), &slen);
-    if (n > 0) {
-        out_read = static_cast<std::size_t>(n);
+    if (n >= 0) {
+        out_read = static_cast<std::size_t>(n); // Empty UDP datagrams are valid.
         std::memset(from.storage, 0, sizeof(from.storage));
         std::memcpy(from.storage, &ss, slen <= sizeof(from.storage) ? slen : sizeof(from.storage));
         from.len = slen;
         return IoResult::Ok;
     }
-    if (n == 0) return IoResult::Eof;
     const int err = errno;
     if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
     return IoResult::Error;
@@ -114,11 +113,10 @@ IoResult UdpSocket::send_to(const UdpEndpoint& to, const std::uint8_t* src, std:
     const ssize_t n = ::sendto(fd_, src, len, MSG_NOSIGNAL,
                                reinterpret_cast<const sockaddr*>(to.storage),
                                static_cast<socklen_t>(to.len));
-    if (n > 0) {
-        out_sent = static_cast<std::size_t>(n);
+    if (n >= 0) {
+        out_sent = static_cast<std::size_t>(n); // Empty UDP datagrams are valid.
         return IoResult::Ok;
     }
-    if (n == 0) return IoResult::WouldBlock;
     const int err = errno;
     if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
     return IoResult::Error;
@@ -128,11 +126,10 @@ IoResult UdpSocket::send(const std::uint8_t* src, std::size_t len, std::size_t& 
     out_sent = 0;
     if (!valid()) return IoResult::Error;
     const ssize_t n = ::send(fd_, src, len, MSG_NOSIGNAL);
-    if (n > 0) {
-        out_sent = static_cast<std::size_t>(n);
+    if (n >= 0) {
+        out_sent = static_cast<std::size_t>(n); // Empty UDP datagrams are valid.
         return IoResult::Ok;
     }
-    if (n == 0) return IoResult::WouldBlock;
     const int err = errno;
     if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
     return IoResult::Error;
