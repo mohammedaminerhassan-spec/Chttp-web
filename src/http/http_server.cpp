@@ -1805,6 +1805,10 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                 ws::Opcode reply_op = op;
                 ws_handler_(op, payload, reply, reply_op);
                 if (!reply.empty()) {
+                    if (reply.size() > (std::numeric_limits<std::size_t>::max)() - 16) {
+                        conn->state = ConnState::Closing;
+                        return false;
+                    }
                     const std::size_t need = reply.size() + 16;
                     std::uint8_t* dst = nullptr;
                     std::size_t cap = 0;
