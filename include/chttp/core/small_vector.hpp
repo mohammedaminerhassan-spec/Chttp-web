@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <limits>
+#include <exception>
 #include <type_traits>
 #include <utility>
 
@@ -18,6 +20,7 @@ namespace chttp {
 // ============================================================================
 template <typename T, std::size_t N>
 class FixedVector {
+    static_assert(N > 0, "FixedVector capacity must be greater than zero");
 public:
     using value_type = T;
     using iterator = T*;
@@ -133,6 +136,7 @@ private:
 // ============================================================================
 template <typename T, std::size_t InlineN>
 class SmallVector {
+    static_assert(InlineN > 0, "SmallVector inline capacity must be greater than zero");
 public:
     using iterator = T*;
     using const_iterator = const T*;
@@ -142,7 +146,7 @@ public:
     ~SmallVector() noexcept {
         clear();
         if (is_heap()) {
-            ::operator delete(data_);
+            ::operator delete(data_, std::align_val_t{alignof(T)});
         }
     }
 
@@ -171,20 +175,20 @@ public:
     }
 
     CHTTP_FORCE_INLINE void push_back(const T& v) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(cap_ * 2);
+        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
         ::new (static_cast<void*>(data_ + size_)) T(v);
         ++size_;
     }
 
     CHTTP_FORCE_INLINE void push_back(T&& v) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(cap_ * 2);
+        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
         ::new (static_cast<void*>(data_ + size_)) T(std::move(v));
         ++size_;
     }
 
     template <typename... Args>
     CHTTP_FORCE_INLINE T& emplace_back(Args&&... args) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(cap_ * 2);
+        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
         T* p = ::new (static_cast<void*>(data_ + size_)) T(std::forward<Args>(args)...);
         ++size_;
         return *p;
@@ -217,7 +221,8 @@ private:
     CHTTP_FORCE_INLINE const T* inline_ptr() const noexcept { return reinterpret_cast<const T*>(inline_storage_); }
 
     CHTTP_NOINLINE void grow(std::size_t new_cap) noexcept {
-        auto* next = static_cast<T*>(::operator new(sizeof(T) * new_cap));
+        if (new_cap > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) std::terminate();
+        auto* next = static_cast<T*>(::operator new(sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
         if constexpr (std::is_trivially_copyable_v<T>) {
             if (size_ > 0) std::memcpy(next, data_, sizeof(T) * size_);
         } else {
@@ -226,9 +231,14 @@ private:
                 data_[i].~T();
             }
         }
-        if (is_heap()) ::operator delete(data_);
+        if (is_heap()) ::operator delete(data_, std::align_val_t{alignof(T)});
         data_ = next;
         cap_ = new_cap;
+    }
+
+    [[nodiscard]] CHTTP_FORCE_INLINE std::size_t next_capacity() const noexcept {
+        if (cap_ > (std::numeric_limits<std::size_t>::max)() / 2) std::terminate();
+        return cap_ * 2;
     }
 
     T*                      data_;
