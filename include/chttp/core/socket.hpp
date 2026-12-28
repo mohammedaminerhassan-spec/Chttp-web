@@ -97,7 +97,8 @@ public:
     // Non-blocking accept
     [[nodiscard]] TcpSocket accept_one() noexcept;
 
-    // Client connect (blocking with timeout_ms or non-blocking if timeout_ms == 0)
+    // Client connect. Nonblocking + timeout_ms==0 may return while pending;
+    // blocking + timeout_ms==0 waits indefinitely.
     static TcpSocket connect_tcp(std::string_view host, std::uint16_t port,
                                    std::uint32_t timeout_ms = 5000, bool nonblocking = true) noexcept;
 
