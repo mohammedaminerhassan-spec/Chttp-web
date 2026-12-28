@@ -35,7 +35,8 @@ static void test_arena_and_pool() {
     CHECK(!arena.has_overflow());
     CHECK(arena.alloc(8, 3) == nullptr);
     CHECK(align_up(9, 3) == 0);
-    CHECK(align_up_bytes); // placeholder
+    CHECK(align_up((std::numeric_limits<std::size_t>::max)() - 3, 8) == 0);
+    CHECK(aligned_alloc_bytes(32, 3) == nullptr);
         char* tmp = arena.alloc_chars(200);
         CHECK(tmp != nullptr);
         CHECK(arena.used() > 192);
@@ -882,6 +883,113 @@ static void test_read_backpressure() {
     }
     CHECK(!eof);
     CHECK(total >= 2000000u); // all 20 x 100000 body bytes arrived
+    server.stop();
+}
+
+static void test_event_loop_failed_modify_state() {
+    int fds[2] = {-1, -1};
+    CHECK(::pipe(fds) == 0);
+    if (fds[0] < 0 || fds[1] < 0) return;
+
+    EventLoop loop(8);
+    const std::uint64_t handle = loop.add(
+        fds[0], kEvRead,
+        +[](chttp_socket_t, std::uint32_t, void*) noexcept {}, nullptr);
+    CHECK(handle != 0);
+    if (handle != 0) {
+        ::close(fds[0]); // force EPOLL_CTL_MOD to fail with EBADF
+        CHECK(!loop.modify_handle(handle, kEvWrite));
+        // The failed modify must not update the cached state and report a
+        // false success on an identical retry.
+        CHECK(!loop.modify_handle(handle, kEvWrite));
+        CHECK(loop.remove_handle(handle));
+    } else {
+        ::close(fds[0]);
+    }
+    ::close(fds[1]);
+}
+
+static void test_udp_empty_datagrams() {
+    UdpSocket server;
+    UdpSocket client;
+    CHECK(server.bind("127.0.0.1", 0, false));
+    CHECK(client.bind("127.0.0.1", 0, false));
+    if (!server.valid() || !client.valid()) return;
+
+    auto endpoint_for = [](UdpSocket& socket, UdpEndpoint& out) {
+        sockaddr_storage ss{};
+        socklen_t len = sizeof(ss);
+        if (::getsockname(socket.native_handle(), reinterpret_cast<sockaddr*>(&ss), &len) != 0 ||
+            len > sizeof(out.storage)) return false;
+        std::memcpy(out.storage, &ss, len);
+        out.len = len;
+        return true;
+    };
+
+    UdpEndpoint server_ep, client_ep;
+    CHECK(endpoint_for(server, server_ep));
+    CHECK(endpoint_for(client, client_ep));
+    if (!server_ep.valid() || !client_ep.valid()) return;
+
+    std::uint8_t byte = 0;
+    std::size_t amount = 99;
+    CHECK(client.send_to(server_ep, nullptr, 0, amount) == IoResult::Ok && amount == 0);
+    UdpEndpoint from;
+    amount = 99;
+    CHECK(server.recv_from(from, &byte, 1, amount) == IoResult::Ok &&
+          amount == 0 && from.valid());
+
+    CHECK(server.send_to(from, nullptr, 0, amount) == IoResult::Ok && amount == 0);
+    UdpEndpoint reply_from;
+    amount = 99;
+    CHECK(client.recv_from(reply_from, &byte, 1, amount) == IoResult::Ok && amount == 0);
+
+    CHECK(server.connect_to(client_ep));
+    amount = 99;
+    CHECK(server.send(nullptr, 0, amount) == IoResult::Ok && amount == 0);
+    amount = 99;
+    CHECK(client.recv(&byte, 1, amount) == IoResult::Ok && amount == 0);
+}
+
+static void test_http_header_size_one_read() {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_conns = 8;
+    cfg.max_header_size = 64;
+
+    HttpServer server(cfg);
+    server.router().get("/", [](const HttpRequest&, Response& res) { res.text("should-not-run"); });
+    CHECK(server.bind());
+    if (!server.bound_port()) return;
+    CHECK(server.start_async());
+
+    TcpSocket client = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000, false);
+    CHECK(client.valid());
+    if (client.valid()) {
+        client.set_recv_timeout_ms(3000);
+        const std::string request =
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(100, 'a') + "\r\n\r\n";
+        std::size_t sent_total = 0;
+        while (sent_total < request.size()) {
+            std::size_t sent = 0;
+            const IoResult wr = client.send_some(
+                reinterpret_cast<const std::uint8_t*>(request.data() + sent_total),
+                request.size() - sent_total, sent);
+            CHECK(wr == IoResult::Ok && sent > 0);
+            if (wr != IoResult::Ok || sent == 0) break;
+            sent_total += sent;
+        }
+        std::string response;
+        std::uint8_t buf[512];
+        for (int i = 0; i < 10 && response.find("\r\n\r\n") == std::string::npos; ++i) {
+            std::size_t got = 0;
+            const IoResult rr = client.recv_some(buf, sizeof(buf), got);
+            if (rr != IoResult::Ok || got == 0) break;
+            response.append(reinterpret_cast<const char*>(buf), got);
+        }
+        CHECK(response.starts_with("HTTP/1.1 431"));
+    }
     server.stop();
 }
 
