@@ -75,13 +75,14 @@ bool EventLoop::modify_handle(std::uint64_t handle, std::uint32_t events) noexce
     FdEntry* e = lookup(handle);
     if (!e) return false;
     if (e->events == events) return true; // skip redundant syscall
-    e->events = events;
     epoll_event ev{};
     ev.data.u64 = handle;
     ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
                 ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
                 static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
-    return ::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, e->fd, &ev) == 0;
+    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, e->fd, &ev) != 0) return false;
+    e->events = events;
+    return true;
 }
 
 bool EventLoop::remove_handle(std::uint64_t handle) noexcept {
