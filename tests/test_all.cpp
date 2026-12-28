@@ -190,7 +190,7 @@ static void test_http1_parser_and_builder() {
         CHECK(Http1Parser::parse_request(bad_lf, breq, bc) == ParseResult::Error);
         const std::string bad_ctl = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a\vb\r\n\r\n";
         CHECK(Http1Parser::parse_request(bad_ctl, breq, bc) == ParseResult::Error);
-        const std::string bad_name = "GET / HTTP/1.1\\r\\nHost: x\\r\\nBad/Name: value\\r\\n\\r\\n";
+        const std::string bad_name = "GET / HTTP/1.1\r\nHost: x\r\nBad/Name: value\r\n\r\n";
         CHECK(Http1Parser::parse_request(bad_name, breq, bc) == ParseResult::Error);
         const std::string duplicate_host =
             "GET / HTTP/1.1\r\nHost: one\r\nHost: two\r\n\r\n";
