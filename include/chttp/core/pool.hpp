@@ -19,8 +19,10 @@ namespace chttp {
 template <typename T, std::size_t Align = kCacheLineSize>
 class ObjectPool {
     static constexpr std::size_t kSlotAlign = Align > alignof(T) ? Align : alignof(T);
+    static_assert(is_power_of_two(kSlotAlign), "ObjectPool alignment must be a power of two");
     static constexpr std::size_t kMinSlot   = sizeof(void*);
     static constexpr std::size_t kSlotSize  = align_up(sizeof(T) > kMinSlot ? sizeof(T) : kMinSlot, kSlotAlign);
+    static_assert(kSlotSize != 0, "ObjectPool slot size overflow");
 
     struct FreeNode {
         FreeNode* next;
