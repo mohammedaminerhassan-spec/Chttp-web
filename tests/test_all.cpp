@@ -182,6 +182,14 @@ static void test_http1_parser_and_builder() {
     CHECK(Http1Parser::parse_response(resp_wire2, rv2, rcons2) == ParseResult::Complete);
     CHECK(rv2.status_code == 200 && rv2.body == "{\"ok\":true}");
 
+    // Invalid buffers/header arrays fail safely without pointer arithmetic.
+    Http1Builder null_builder(nullptr, 0);
+    CHECK(null_builder.build_response(200, "text/plain", "x").empty());
+    null_builder.reset();
+    CHECK(!null_builder.overflow());
+    CHECK(builder.build_response(200, "text/plain", "x", true, nullptr, 1).empty());
+    CHECK(builder.build_response(1000, "text/plain", "x").empty());
+
     // Bare LF or NUL inside a header value must be rejected (smuggling guard).
     {
         const std::string bad_lf = "GET / HTTP/1.1\r\nHost: x\r\nX-T: a\nb\r\n\r\n";
@@ -308,6 +316,15 @@ static void test_http2_and_hpack() {
     CHECK(decoded[1].name == "content-type" && decoded[1].value == "application/json");
     CHECK(decoded[2].name == "x-framework" && decoded[2].value == "chttp");
 
+    // Expanded indexed fields count toward the 32-byte-per-field HPACK limit.
+    h2::HpackCodec limited_decoder;
+    limited_decoder.set_max_header_list_size(40);
+    const std::uint8_t indexed_method_get[] = {0x82}; // :method: GET => 42 bytes
+    HeaderList limited_headers;
+    std::string limited_scratch;
+    CHECK(!limited_decoder.decode(indexed_method_get, sizeof(indexed_method_get),
+                                  limited_headers, limited_scratch));
+
     // RFC 7541 Appendix C.4.1 Huffman-encoded ":authority: www.example.com"
     const std::uint8_t huff_block[] = {
         0x41, // Literal with incremental indexing, static name idx 1 (:authority)
@@ -319,6 +336,60 @@ static void test_http2_and_hpack() {
     CHECK(dec.decode(huff_block, sizeof(huff_block), hdec, hscratch));
     CHECK(hdec.size() == 1);
     CHECK(hdec[0].name == ":authority" && hdec[0].value == "www.example.com");
+}
+
+static void test_h2_limits_and_receive_windows() {
+    // SETTINGS_INITIAL_WINDOW_SIZE changes stream windows, not the fixed
+    // 65,535-byte connection-level receive window.
+    {
+        h2::Settings local;
+        local.initial_window_size = 1024;
+        h2::Session srv(h2::Session::Role::Server, local);
+        h2::Session cli(h2::Session::Role::Client);
+        cli.start();
+        srv.start();
+        CHECK(srv.feed(cli.out_data(), cli.out_size()));
+        cli.consume_out(cli.out_size());
+
+        h2::HpackCodec enc;
+        Header hdrs[] = {{":method", "POST"}, {":path", "/flow"}, {":scheme", "https"}, {":authority", "x"}};
+        std::uint8_t block[256];
+        const std::size_t blen = enc.encode(hdrs, 4, block, sizeof(block));
+        CHECK(blen > 0);
+        std::uint8_t hbuf[512];
+        const std::size_t hn = h2::write_headers_frame(hbuf, sizeof(hbuf), 1, block, blen, true, false);
+        CHECK(hn > 0 && srv.feed(hbuf, hn));
+        CHECK(srv.active_streams() == 1);
+
+        const std::string body(1025, 'b');
+        std::vector<std::uint8_t> dbuf(9 + body.size());
+        const std::size_t dn = h2::write_data_frame(
+            dbuf.data(), dbuf.size(), 1,
+            reinterpret_cast<const std::uint8_t*>(body.data()), body.size(), false);
+        CHECK(dn == dbuf.size() && srv.feed(dbuf.data(), dn));
+        CHECK(srv.active_streams() == 0);
+    }
+
+    // An unterminated HEADERS block cannot accumulate compressed HPACK bytes
+    // beyond the configured limit plus bounded compression slack.
+    {
+        h2::Settings local;
+        local.max_header_list_size = 16;
+        h2::Session srv(h2::Session::Role::Server, local);
+        h2::Session cli(h2::Session::Role::Client);
+        cli.start();
+        srv.start();
+        CHECK(srv.feed(cli.out_data(), cli.out_size()));
+        cli.consume_out(cli.out_size());
+
+        constexpr std::size_t kOversizedBlock = 16 + 4096 + 1;
+        std::vector<std::uint8_t> wire(9 + kOversizedBlock, 0);
+        h2::write_frame_header(wire.data(), {
+            static_cast<std::uint32_t>(kOversizedBlock), h2::FrameType::Headers, 0, 1
+        });
+        CHECK(!srv.feed(wire.data(), wire.size()));
+        CHECK(srv.closed());
+    }
 }
 
 static void test_h2_continuation_and_flow() {
@@ -1402,6 +1473,7 @@ int main() {
     test_http_header_size_one_read();
     test_http1_parser_and_builder();
     test_http2_and_hpack();
+    test_h2_limits_and_receive_windows();
     test_h2_session();
     test_h2_continuation_and_flow();
     test_split_request();
