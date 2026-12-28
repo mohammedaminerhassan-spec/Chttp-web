@@ -180,7 +180,7 @@ COLS = [
     (3, "Pipelined x16 RPS", False, parse_num),
     (4, "JSON RPS", False, parse_num),
     (5, "Idle RSS", True, parse_num),
-    (6, "Peak RSS", True, parse_num),
+    (6, "Sampled Peak RSS", True, parse_num),
 ]
 MEDALS = ["🥇", "🥈", "🥉"]
 
