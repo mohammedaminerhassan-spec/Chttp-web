@@ -139,11 +139,10 @@ IoResult UdpSocket::recv(std::uint8_t* dst, std::size_t cap, std::size_t& out_re
     out_read = 0;
     if (!valid() || cap == 0) return IoResult::Error;
     const ssize_t n = ::recv(fd_, dst, cap, 0);
-    if (n > 0) {
-        out_read = static_cast<std::size_t>(n);
+    if (n >= 0) {
+        out_read = static_cast<std::size_t>(n); // Empty UDP datagrams are valid.
         return IoResult::Ok;
     }
-    if (n == 0) return IoResult::Eof;
     const int err = errno;
     if (err == EAGAIN || err == EWOULDBLOCK || err == EINTR) return IoResult::WouldBlock;
     return IoResult::Error;
