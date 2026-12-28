@@ -3,6 +3,7 @@
 
 #include <cstring>
 #include <random>
+#include <limits>
 
 namespace chttp::ws {
 
@@ -235,6 +236,8 @@ bool WsClient::send_raw_frame(Opcode op, const void* data, std::size_t len) noex
     std::uint8_t key[4];
     std::memcpy(key, &mask_seq_, 4);
 
+    if (len > (std::numeric_limits<std::size_t>::max)() - 16 ||
+        (len > 0 && data == nullptr)) return false;
     const std::size_t need = len + 16;
     if (send_buf_.size() < need) send_buf_.resize(need);
     const std::size_t flen = encode_frame(send_buf_.data(), send_buf_.size(), op, data, len, true, true, key);
@@ -275,6 +278,11 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
                 return false;
             }
             if (st == DecodeStatus::Complete) {
+                // RFC 6455 requires server-to-client frames to be unmasked.
+                if (f.masked) {
+                    close();
+                    return false;
+                }
                 recv_off_ += consumed;
                 if (recv_off_ == recv_buf_.size()) {
                     recv_buf_.clear();
