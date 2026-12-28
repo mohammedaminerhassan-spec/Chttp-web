@@ -41,6 +41,13 @@ CHTTP_FORCE_INLINE bool valid_request_line(std::string_view line) noexcept {
     return true;
 }
 
+CHTTP_FORCE_INLINE bool has_invalid_header_value_char(std::string_view value) noexcept {
+    for (unsigned char c : value) {
+        if ((c < 0x20 && c != '\t') || c == 0x7F) return true;
+    }
+    return false;
+}
+
 CHTTP_FORCE_INLINE bool is_host_colon(const char* p) noexcept {
     if constexpr (std::endian::native == std::endian::little) {
         std::uint32_t w = 0;
@@ -380,8 +387,9 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 return len > (kMaxUriLength + 16384) ? ParseResult::Error : ParseResult::Incomplete;
             }
             if (CHTTP_UNLIKELY(nl + 1 >= end)) return ParseResult::Incomplete;
-            if (CHTTP_UNLIKELY(nl[1] != '\n')) return ParseResult::Error;
+            if (CHTTP_UNLIKELY(nl[1] != '\n' || has_host)) return ParseResult::Error;
             const std::string_view value = trim_ows({p + 5, static_cast<std::size_t>(nl - (p + 5))});
+            if (CHTTP_UNLIKELY(has_invalid_header_value_char(value))) return ParseResult::Error;
             if (CHTTP_UNLIKELY(!out.headers.push_back(Header{{p, 4}, value}))) {
                 return ParseResult::Error;
             }
@@ -406,6 +414,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
         // Bare LF/NUL anywhere before the CR was already rejected by the scan.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(has_invalid_header_value_char(value))) return ParseResult::Error;
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error; // Reject header flood (> kMaxHeaders)
@@ -415,6 +424,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         switch (name.size()) {
             case 4:
                 if (simd::eq_icase_lower_lit(name, "host")) {
+                    if (has_host) return ParseResult::Error;
                     has_host = true;
                 }
                 break;
@@ -574,8 +584,10 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
             std::string_view name;
             std::string_view value;
             if (CHTTP_LIKELY(nl - p >= 5 && is_host_colon(p))) {
+                if (CHTTP_UNLIKELY(st.has_host)) return ParseResult::Error;
                 name = {p, 4};
                 value = trim_ows({p + 5, static_cast<std::size_t>(nl - (p + 5))});
+                if (CHTTP_UNLIKELY(has_invalid_header_value_char(value))) return ParseResult::Error;
                 if (CHTTP_UNLIKELY(!st.headers.push(HeaderOff{
                         static_cast<std::uint32_t>(name.data() - data), static_cast<std::uint32_t>(name.size()),
                         static_cast<std::uint32_t>(value.data() - data), static_cast<std::uint32_t>(value.size())}))) {
@@ -591,6 +603,7 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
             name = {p, static_cast<std::size_t>(colon - p)};
             if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
             value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+            if (CHTTP_UNLIKELY(has_invalid_header_value_char(value))) return ParseResult::Error;
             if (CHTTP_UNLIKELY(!st.headers.push(HeaderOff{
                     static_cast<std::uint32_t>(name.data() - data), static_cast<std::uint32_t>(name.size()),
                     static_cast<std::uint32_t>(value.data() - data), static_cast<std::uint32_t>(value.size())}))) {
@@ -599,7 +612,10 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
 
             switch (name.size()) {
                 case 4:
-                    if (simd::eq_icase_lower_lit(name, "host")) st.has_host = true;
+                    if (simd::eq_icase_lower_lit(name, "host")) {
+                        if (st.has_host) return ParseResult::Error;
+                        st.has_host = true;
+                    }
                     break;
                 case 6:
                     if (simd::eq_icase_lower_lit(name, "expect") &&
@@ -748,6 +764,7 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         if (CHTTP_UNLIKELY(name.empty() || has_invalid_header_name_char(name))) return ParseResult::Error;
         // Bare LF/NUL anywhere before the CR was already rejected by the scan.
         const std::string_view value = trim_ows({colon + 1, static_cast<std::size_t>(nl - (colon + 1))});
+        if (CHTTP_UNLIKELY(has_invalid_header_value_char(value))) return ParseResult::Error;
 
         if (CHTTP_UNLIKELY(!out.headers.push_back(Header{name, value}))) {
             return ParseResult::Error;
