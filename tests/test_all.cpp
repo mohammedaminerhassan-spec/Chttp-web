@@ -195,7 +195,7 @@ static void test_http1_parser_and_builder() {
         std::size_t used = 0;
         CHECK(Http1Parser::parse_request(bad_target, bad, used) == ParseResult::Error);
         std::string bad_nul_target = "GET /bad";
-        bad_nul_target.push_back('\\0');
+        bad_nul_target.push_back('\0');
         bad_nul_target += "path HTTP/1.1\r\nHost: localhost\r\n\r\n";
         CHECK(Http1Parser::parse_request(bad_nul_target, bad, used) == ParseResult::Error);
     }
