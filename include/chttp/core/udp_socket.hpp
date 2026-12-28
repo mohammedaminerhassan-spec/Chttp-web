@@ -21,7 +21,7 @@ struct UdpEndpoint {
 
     [[nodiscard]] std::uint16_t port() const noexcept;
     [[nodiscard]] std::string address_string() const; // "127.0.0.1" / "::1"
-    [[nodiscard]] bool valid() const noexcept { return len >= 16; }
+    [[nodiscard]] bool valid() const noexcept { return len >= 16 && len <= sizeof(storage); }
 };
 
 // Minimal Linux UDP socket: bind / recv_from / send_to / connect, with
