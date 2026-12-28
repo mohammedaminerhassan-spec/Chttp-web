@@ -9,6 +9,7 @@
 #include <cstring>
 #include <new>
 #include <string_view>
+#include <limits>
 
 namespace chttp {
 
@@ -20,15 +21,22 @@ namespace chttp {
 }
 
 [[nodiscard]] CHTTP_FORCE_INLINE constexpr std::size_t align_up(std::size_t n, std::size_t align) noexcept {
+    if (!is_power_of_two(align) ||
+        n > (std::numeric_limits<std::size_t>::max)() - (align - 1)) return 0;
     return (n + (align - 1)) & ~(align - 1);
 }
 
 [[nodiscard]] CHTTP_FORCE_INLINE constexpr std::uintptr_t align_up_ptr(std::uintptr_t ptr, std::size_t align) noexcept {
+    if (!is_power_of_two(align) ||
+        ptr > (std::numeric_limits<std::uintptr_t>::max)() - (align - 1)) return 0;
     return (ptr + (align - 1)) & ~(static_cast<std::uintptr_t>(align) - 1);
 }
 
 [[nodiscard]] CHTTP_FORCE_INLINE constexpr std::size_t next_power_of_two(std::size_t n) noexcept {
     if (n <= 1) return 1;
+    constexpr std::size_t highest_power =
+        std::size_t{1} << (std::numeric_limits<std::size_t>::digits - 1);
+    if (n > highest_power) return 0;
     return std::bit_ceil(n);
 }
 
@@ -36,8 +44,11 @@ namespace chttp {
 // Cache-Line Aligned Memory Allocation (for slab pools, arenas, rings)
 // ============================================================================
 [[nodiscard]] CHTTP_FORCE_INLINE void* aligned_alloc_bytes(std::size_t size, std::size_t alignment = kCacheLineSize) noexcept {
-    if (size == 0) return nullptr;
+    // std::aligned_alloc requires a supported alignment and a size that is
+    // an exact multiple of it. Engine allocations are at least pointer-aligned.
+    if (size == 0 || alignment < sizeof(void*) || !is_power_of_two(alignment)) return nullptr;
     const std::size_t aligned_size = align_up(size, alignment);
+    if (aligned_size == 0) return nullptr;
     return std::aligned_alloc(alignment, aligned_size);
 }
 
