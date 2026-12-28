@@ -1,6 +1,7 @@
 #include "chttp/ws/websocket.hpp"
 
 #include <cstring>
+#include <limits>
 
 namespace chttp::ws {
 
@@ -200,6 +201,7 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
                           Frame& out, std::size_t& consumed,
                           bool unmask_inplace) noexcept {
     consumed = 0;
+    if (len > 0 && !buf) return DecodeStatus::Error;
     if (len < 2) return DecodeStatus::Incomplete;
 
     const std::uint8_t b0 = buf[0];
@@ -278,6 +280,15 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
 std::size_t encode_frame(std::uint8_t* dst, std::size_t cap,
                          Opcode opcode, const void* payload, std::size_t payload_len,
                          bool fin, bool mask, const std::uint8_t mask_key[4]) noexcept {
+    const bool valid_opcode = opcode == Opcode::Continuation || opcode == Opcode::Text ||
+        opcode == Opcode::Binary || opcode == Opcode::Close || opcode == Opcode::Ping ||
+        opcode == Opcode::Pong;
+    const bool control = opcode == Opcode::Close || opcode == Opcode::Ping || opcode == Opcode::Pong;
+    if (!dst || !valid_opcode || (payload_len > 0 && !payload) ||
+        (control && (!fin || payload_len > 125)) ||
+        (mask && !mask_key) ||
+        payload_len > static_cast<std::size_t>((std::numeric_limits<std::int64_t>::max)())) return 0;
+
     std::size_t header_len = 2;
     if (payload_len <= 125) {
         header_len = 2;
@@ -288,7 +299,7 @@ std::size_t encode_frame(std::uint8_t* dst, std::size_t cap,
     }
     if (mask) header_len += 4;
 
-    if (header_len + payload_len > cap) return 0;
+    if (header_len > cap || payload_len > cap - header_len) return 0;
 
     dst[0] = static_cast<std::uint8_t>((fin ? 0x80 : 0x00) | (static_cast<std::uint8_t>(opcode) & 0x0F));
     std::size_t pos = 2;
@@ -309,8 +320,8 @@ std::size_t encode_frame(std::uint8_t* dst, std::size_t cap,
     }
 
     if (mask) {
-        std::uint8_t key[4] = {0x12, 0x34, 0x56, 0x78};
-        if (mask_key) std::memcpy(key, mask_key, 4);
+        std::uint8_t key[4];
+        std::memcpy(key, mask_key, 4);
         std::memcpy(dst + pos, key, 4);
         pos += 4;
         if (payload_len > 0) {
