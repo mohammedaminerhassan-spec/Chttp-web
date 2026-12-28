@@ -20,10 +20,17 @@ class alignas(kCacheLineSize) RingBuffer {
 public:
     explicit RingBuffer(std::size_t capacity = kDefaultRecvBufSize) noexcept
         : cap_(next_power_of_two(capacity < 64 ? 64 : capacity))
-        , mask_(cap_ - 1)
+        , mask_(cap_ == 0 ? 0 : cap_ - 1)
         , head_(0)
         , tail_(0)
-        , buf_(static_cast<std::uint8_t*>(aligned_alloc_bytes(cap_, kCacheLineSize))) {}
+        , buf_(cap_ != 0 ? static_cast<std::uint8_t*>(aligned_alloc_bytes(cap_, kCacheLineSize)) : nullptr) {
+        // Allocation failure must produce an inert buffer, not a nonzero
+        // capacity whose methods later perform pointer arithmetic on nullptr.
+        if (!buf_) {
+            cap_ = 0;
+            mask_ = 0;
+        }
+    }
 
     ~RingBuffer() noexcept {
         if (buf_) aligned_free_bytes(buf_);
@@ -62,8 +69,13 @@ public:
         return *this;
     }
 
-    [[nodiscard]] CHTTP_FORCE_INLINE std::size_t readable() const noexcept { return head_ - tail_; }
-    [[nodiscard]] CHTTP_FORCE_INLINE std::size_t writable() const noexcept { return cap_ - (head_ - tail_); }
+    [[nodiscard]] CHTTP_FORCE_INLINE std::size_t readable() const noexcept {
+        const std::size_t used = head_ - tail_;
+        return used <= cap_ ? used : 0;
+    }
+    [[nodiscard]] CHTTP_FORCE_INLINE std::size_t writable() const noexcept {
+        return cap_ - readable();
+    }
     [[nodiscard]] CHTTP_FORCE_INLINE std::size_t capacity() const noexcept { return cap_; }
     [[nodiscard]] CHTTP_FORCE_INLINE bool empty() const noexcept { return head_ == tail_; }
     [[nodiscard]] CHTTP_FORCE_INLINE bool full() const noexcept { return readable() == cap_; }
@@ -73,7 +85,7 @@ public:
     // Contiguous writable region for direct recv() / WSARecv() into ring buffer
     [[nodiscard]] CHTTP_FORCE_INLINE MutableByteSpan write_span() noexcept {
         const std::size_t avail = writable();
-        if (avail == 0) return {};
+        if (!buf_ || avail == 0) return {};
         const std::size_t idx = head_ & mask_;
         const std::size_t to_end = cap_ - idx;
         return {buf_ + idx, avail < to_end ? avail : to_end};
@@ -82,7 +94,7 @@ public:
     // Contiguous readable region for direct send() / zero-copy parsing
     [[nodiscard]] CHTTP_FORCE_INLINE ByteView read_span() const noexcept {
         const std::size_t avail = readable();
-        if (avail == 0) return {};
+        if (!buf_ || avail == 0) return {};
         const std::size_t idx = tail_ & mask_;
         const std::size_t to_end = cap_ - idx;
         return {buf_ + idx, avail < to_end ? avail : to_end};
@@ -96,7 +108,7 @@ public:
 
     [[nodiscard]] CHTTP_FORCE_INLINE TwoSpan read_spans() const noexcept {
         const std::size_t avail = readable();
-        if (avail == 0) return {};
+        if (!buf_ || avail == 0) return {};
         const std::size_t idx = tail_ & mask_;
         const std::size_t to_end = cap_ - idx;
         if (avail <= to_end) {
@@ -105,8 +117,11 @@ public:
         return {{buf_ + idx, to_end}, {buf_, avail - to_end}};
     }
 
-    CHTTP_FORCE_INLINE void commit_write(std::size_t n) noexcept { head_ += n; }
+    CHTTP_FORCE_INLINE void commit_write(std::size_t n) noexcept {
+        if (n <= writable()) head_ += n;
+    }
     CHTTP_FORCE_INLINE void consume(std::size_t n) noexcept {
+        if (n > readable()) return;
         tail_ += n;
         if (tail_ == head_) {
             // Re-align to 0 when drained so next recv() gets full contiguous cap_!
@@ -119,7 +134,7 @@ public:
     CHTTP_FORCE_INLINE std::size_t write(const void* data, std::size_t len) noexcept {
         const std::size_t avail = writable();
         const std::size_t n = len < avail ? len : avail;
-        if (n == 0) return 0;
+        if (n == 0 || !buf_ || !data) return 0;
 
         const auto* src = static_cast<const std::uint8_t*>(data);
         const std::size_t idx = head_ & mask_;
@@ -143,7 +158,7 @@ public:
     CHTTP_FORCE_INLINE std::size_t read(void* dst, std::size_t len) noexcept {
         const std::size_t avail = readable();
         const std::size_t n = len < avail ? len : avail;
-        if (n == 0) return 0;
+        if (n == 0 || !buf_ || !dst) return 0;
 
         auto* out = static_cast<std::uint8_t*>(dst);
         const std::size_t idx = tail_ & mask_;
@@ -162,7 +177,7 @@ public:
     // Linearize readable data to start of buffer if wrapped (only when parser needs contiguous slice)
     CHTTP_FORCE_INLINE void linearize() noexcept {
         const std::size_t avail = readable();
-        if (avail == 0) { head_ = tail_ = 0; return; }
+        if (!buf_ || avail == 0) { head_ = tail_ = 0; return; }
         const std::size_t idx = tail_ & mask_;
         if (idx == 0) return;
         const std::size_t to_end = cap_ - idx;
