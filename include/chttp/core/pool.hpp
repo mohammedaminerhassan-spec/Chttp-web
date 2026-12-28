@@ -160,7 +160,11 @@ public:
         , active_(0)
         , memory_(nullptr)
         , free_head_(nullptr) {
-        if (block_count_ == 0) return;
+        if (block_count_ == 0 || block_size_ == 0 ||
+            block_count_ > (std::numeric_limits<std::size_t>::max)() / block_size_) {
+            block_count_ = 0;
+            return;
+        }
         memory_ = static_cast<std::uint8_t*>(aligned_alloc_bytes(block_size_ * block_count_, align));
         if (!memory_) {
             block_count_ = 0;
