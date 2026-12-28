@@ -15,6 +15,7 @@ namespace chttp {
 namespace {
 
 std::atomic<std::uint64_t> g_next_router_id{1};
+std::atomic<std::uint64_t> g_next_static_cache_id{1};
 
 std::string_view next_segment(std::string_view& path) noexcept {
     while (!path.empty() && path.front() == '/') path.remove_prefix(1);
@@ -34,6 +35,7 @@ struct StaticCfg {
     std::filesystem::path root;
     bool                  root_ok       = false;
     std::size_t           max_file_size = 0;
+    std::uint64_t         cache_id      = 0;
 };
 
 const char* mime_for_extension(std::string_view ext) noexcept {
@@ -131,6 +133,7 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
     namespace fs = std::filesystem;
     auto cfg = std::make_shared<StaticCfg>();
     cfg->max_file_size = max_file_size;
+    cfg->cache_id = g_next_static_cache_id.fetch_add(1, std::memory_order_relaxed);
     std::error_code ec;
     cfg->root = fs::canonical(fs::path(std::string(root_dir)), ec);
     cfg->root_ok = !ec && fs::is_directory(cfg->root, ec);
@@ -195,7 +198,9 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
                 return static_cast<std::size_t>(fnv1a_64(s));
             }
         };
-        thread_local std::unordered_map<std::string, CachedFile, SvHash, std::equal_to<>> cache;
+        using FileCache = std::unordered_map<std::string, CachedFile, SvHash, std::equal_to<>>;
+        thread_local std::unordered_map<std::uint64_t, FileCache> caches;
+        FileCache& cache = caches[cfg->cache_id];
 
         auto respond = [&](const char* mime, const void* ptr, std::size_t len) {
             resp.status_code = 200;
