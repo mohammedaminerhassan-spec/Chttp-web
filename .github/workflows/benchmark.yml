@@ -78,40 +78,45 @@ jobs:
             rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
             COMMON_FLAGS="-O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
             CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
-            if (
-              set -e
-              zig cc -target x86_64-linux-musl -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
-              zig c++ -target x86_64-linux-musl -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
-              for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
-                obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
-                zig c++ -target x86_64-linux-musl ${CXX_FLAGS} -c "$f" -o "$obj"
-              done
-              zig c++ -target x86_64-linux-musl -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build/bench_chttp
-            ) 2>&1 | tee /tmp/musl_build.log; then
-              if [ -x benchmarks/arena/chttp/build/bench_chttp ]; then
-                file benchmarks/arena/chttp/build/bench_chttp || true
-                ls -lh benchmarks/arena/chttp/build/bench_chttp || true
-                PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
-                spid=$!
-                for _ in $(seq 1 30); do
-                  if curl -sf "http://127.0.0.1:18124/plaintext" >/dev/null 2>&1; then
-                    if curl -sf "http://127.0.0.1:18124/json" | grep -q "Hello, World!"; then
-                      MUSL_OK=1
-                    fi
-                    break
-                  fi
-                  sleep 0.1
+            for LTO_FLAG in "-flto" ""; do
+              echo "==> Building static musl binary directly with zig c++ (LTO='${LTO_FLAG}')"
+              rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
+              if (
+                set -e
+                zig cc -target x86_64-linux-musl ${LTO_FLAG} -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
+                zig c++ -target x86_64-linux-musl ${LTO_FLAG} -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
+                for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
+                  obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
+                  zig c++ -target x86_64-linux-musl ${LTO_FLAG} ${CXX_FLAGS} -c "$f" -o "$obj"
                 done
-                if [ "$MUSL_OK" = "1" ]; then
-                  echo "==> musl smoke test PASSED (Idle VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
+                zig c++ -target x86_64-linux-musl ${LTO_FLAG} -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build/bench_chttp
+              ) 2>&1 | tee /tmp/musl_build.log; then
+                if [ -x benchmarks/arena/chttp/build/bench_chttp ]; then
+                  file benchmarks/arena/chttp/build/bench_chttp || true
+                  ls -lh benchmarks/arena/chttp/build/bench_chttp || true
+                  PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
+                  spid=$!
+                  for _ in $(seq 1 30); do
+                    if curl -sf "http://127.0.0.1:18124/plaintext" >/dev/null 2>&1; then
+                      if curl -sf "http://127.0.0.1:18124/json" | grep -q "Hello, World!"; then
+                        MUSL_OK=1
+                      fi
+                      break
+                    fi
+                    sleep 0.1
+                  done
+                  if [ "$MUSL_OK" = "1" ]; then
+                    echo "==> musl smoke test PASSED (LTO='${LTO_FLAG}', Idle VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
+                  fi
+                  kill "$spid" 2>/dev/null || true
+                  wait "$spid" 2>/dev/null || true
+                  if [ "$MUSL_OK" = "1" ]; then break; fi
                 fi
-                kill "$spid" 2>/dev/null || true
-                wait "$spid" 2>/dev/null || true
+              else
+                ERR_LINE="$(grep -E 'error:|undefined symbol' /tmp/musl_build.log | head -n 1 || true)"
+                echo "::warning::Direct zig musl build failed (LTO='${LTO_FLAG}'): ${ERR_LINE:-see log}"
               fi
-            else
-              ERR_LINE="$(grep -E 'error:|undefined symbol' /tmp/musl_build.log | head -n 1 || true)"
-              echo "::warning::Direct zig musl build failed: ${ERR_LINE:-see log}"
-            fi
+            done
           fi
           if [ "$MUSL_OK" = "1" ]; then
             echo "Built Chttp-web with static musl + libc++ (minimal RSS)"

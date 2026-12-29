@@ -1,7 +1,0 @@
-{
-  "name": "bench_fastify",
-  "version": "1.0.0",
-  "dependencies": {
-    "fastify": "^5.0.0"
-  }
-}

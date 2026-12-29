@@ -1424,8 +1424,12 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                             resp.content_length_override.has_value()))) {
             materialize_writer();
         }
-        std::string_view full_body = resp.body();
-        std::string_view body = head_request ? std::string_view{} : full_body;
+        std::string_view full_body;
+        std::string_view body;
+        if (resp.body_writer == nullptr) {
+            full_body = resp.body();
+            body = head_request ? std::string_view{} : full_body;
+        }
         bool built_fast = false;
 
         // Template fast path: 200 + known content-type + no extra headers.
