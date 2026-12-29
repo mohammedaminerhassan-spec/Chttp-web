@@ -2172,9 +2172,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                 if (had_events && cfg_.epoll_spin_iters > 0) {
                     for (int s = 0; s < cfg_.epoll_spin_iters; ++s) {
                         if (::io_uring_peek_cqe(&ring, &cqe) == 0) break;
-                        if (s + 1 == cfg_.epoll_spin_iters) {
-                            ::sched_yield();
-                        } else if (s >= 4) {
+                        if (s >= 4) {
 #if defined(__x86_64__)
                             __builtin_ia32_pause();
 #elif defined(__aarch64__)

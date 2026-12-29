@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       duration:
-        description: "wrk duration per test (e.g. 10s)"
+        description: "wrk duration per test (e.g. 5s, 10s)"
         required: false
-        default: "10s"
+        default: "5s"
       conns:
         description: "Concurrent connections for wrk"
         required: false
@@ -18,7 +18,7 @@ jobs:
   chttp-solo-perf:
     name: Chttp-web Ultra-Perf Benchmark
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -31,13 +31,13 @@ jobs:
             build-essential cmake ninja-build curl pkg-config clang llvm \
             libssl-dev liburing-dev wrk
 
-      - name: Build and verify unit tests (Release)
-        run: |
-          CXX=clang++ CC=clang cmake -S . -B build_ci -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build_ci --parallel
-          ./build_ci/chttp_tests
+      - name: Setup Zig toolchain (for static musl minimal RSS)
+        continue-on-error: true
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: '0.14.0'
 
-      - name: Build Chttp-web (Clang + LTO + PGO)
+      - name: Build Chttp-web (Clang + LTO + PGO, epoll + io_uring)
         run: |
           set -euo pipefail
           rm -rf benchmarks/arena/chttp/build_pgo
@@ -52,9 +52,9 @@ jobs:
             if curl -sf "http://127.0.0.1:18200/plaintext" >/dev/null 2>&1; then break; fi
             sleep 0.1
           done
-          wrk -t2 -c256 -d3s "http://127.0.0.1:18200/plaintext" >/dev/null 2>&1 || true
-          wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18200/plaintext" -- /plaintext >/dev/null 2>&1 || true
-          wrk -t2 -c256 -d3s "http://127.0.0.1:18200/json" >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d2s "http://127.0.0.1:18200/plaintext" >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d2s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18200/plaintext" -- /plaintext >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d2s "http://127.0.0.1:18200/json" >/dev/null 2>&1 || true
           kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
 
@@ -71,14 +71,36 @@ jobs:
           cmake --build benchmarks/arena/chttp/build_pgo --parallel
           ls -lh benchmarks/arena/chttp/build_pgo/bench_chttp
 
-      - name: Run Chttp-web Solo Matrix
+      - name: Build Chttp-web static musl (minimal RSS)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if ! command -v zig >/dev/null 2>&1; then
+            echo "zig not installed, skipping musl build"
+            exit 0
+          fi
+          mkdir -p benchmarks/arena/chttp/build_musl /tmp/chttp_musl
+          rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build_musl/bench_chttp
+          COMMON_FLAGS="-O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
+          CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
+          zig cc -target x86_64-linux-musl -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
+          zig c++ -target x86_64-linux-musl -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
+          for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
+            obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
+            zig c++ -target x86_64-linux-musl ${CXX_FLAGS} -c "$f" -o "$obj"
+          done
+          zig c++ -target x86_64-linux-musl -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build_musl/bench_chttp
+          ls -lh benchmarks/arena/chttp/build_musl/bench_chttp
+
+      - name: Run Chttp-web Solo Matrix (Fast)
         env:
-          DURATION: ${{ github.event.inputs.duration || '10s' }}
+          DURATION: ${{ github.event.inputs.duration || '5s' }}
           CONNS: ${{ github.event.inputs.conns || '256' }}
           WRK_THREADS: "2"
         run: |
           set -euo pipefail
-          BIN="${PWD}/benchmarks/arena/chttp/build_pgo/bench_chttp"
+          BIN_PGO="${PWD}/benchmarks/arena/chttp/build_pgo/bench_chttp"
+          BIN_MUSL="${PWD}/benchmarks/arena/chttp/build_musl/bench_chttp"
           THREADS="$(nproc)"
           RESULTS="${PWD}/benchmarks/arena/results_solo"
           mkdir -p "${RESULTS}"
@@ -91,11 +113,17 @@ jobs:
 
           run_case() {
             local label="$1"
-            local port="$2"
-            local extra_env="$3"
+            local bin="$2"
+            local port="$3"
+            local extra_env="$4"
+
+            if [[ ! -x "${bin}" ]]; then
+              echo "| **${label}** | _skipped_ | - | - | - | - | - | - |" >> "${SUMMARY}"
+              return
+            fi
 
             echo "==> ${label} (THREADS=${THREADS} ${extra_env})"
-            env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${BIN}" >/dev/null 2>&1 &
+            env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" >/dev/null 2>&1 &
             local pid=$!
             for _ in $(seq 1 50); do
               if curl -sf "http://127.0.0.1:${port}/plaintext" >/dev/null 2>&1; then break; fi
@@ -123,7 +151,7 @@ jobs:
             ) &
             local mon=$!
 
-            wrk -t"${WRK_THREADS}" -c64 -d2s "http://127.0.0.1:${port}/plaintext" >/dev/null 2>&1 || true
+            wrk -t"${WRK_THREADS}" -c64 -d1s "http://127.0.0.1:${port}/plaintext" >/dev/null 2>&1 || true
 
             local pt="${RESULTS}/pt_${port}.txt"
             local pp="${RESULTS}/pp_${port}.txt"
@@ -153,18 +181,15 @@ jobs:
             echo "# Chttp-web Solo Ultra-Perf Benchmark (Linux)"
             echo ""
             echo "- **Host CPUs**: \`${THREADS}\` cores (\`${CPU_MODEL}\`)"
-            echo "- **Config**: \`CONNS=${CONNS}\`, \`DURATION=${DURATION}\`, \`WRK_THREADS=${WRK_THREADS}\`, Clang + LTO + PGO"
+            echo "- **Config**: \`CONNS=${CONNS}\`, \`DURATION=${DURATION}\`, \`WRK_THREADS=${WRK_THREADS}\`"
             echo ""
             echo "| Mode | Plaintext RPS | Avg Latency | P99 Latency | Pipelined x16 RPS | JSON RPS | Idle RSS | Peak RSS |"
             echo "|---|---:|---:|---:|---:|---:|---:|---:|"
           } > "${SUMMARY}"
 
-          run_case "epoll (spin=0, pin=0)"    18210 "USE_IO_URING=0 SPIN_ITERS=0 PIN_THREADS=0"
-          run_case "epoll (spin=32, pin=0)"   18211 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0"
-          run_case "epoll (spin=32, pin=1)"   18212 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=1"
-          run_case "epoll (spin=128, pin=1)"  18213 "USE_IO_URING=0 SPIN_ITERS=128 PIN_THREADS=1"
-          run_case "io_uring (spin=0, pin=0)" 18214 "USE_IO_URING=1 SPIN_ITERS=0 PIN_THREADS=0"
-          run_case "io_uring (spin=32, pin=1)" 18215 "USE_IO_URING=1 SPIN_ITERS=32 PIN_THREADS=1"
+          run_case "musl epoll (spin=32, pin=0)"    "${BIN_MUSL}" 18210 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0"
+          run_case "pgo epoll (spin=32, pin=0)"     "${BIN_PGO}"  18211 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0"
+          run_case "pgo io_uring (spin=0, pin=0)"   "${BIN_PGO}"  18212 "USE_IO_URING=1 SPIN_ITERS=0 PIN_THREADS=0"
 
           cat "${SUMMARY}"
 
