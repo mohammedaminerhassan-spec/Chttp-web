@@ -107,17 +107,14 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     epoll_event evs[kMaxEvents];
     int n = 0;
     // Spin-before-block (adaptive): a few plain non-blocking rechecks catch
-    // the closed-loop client's next request at zero syscall extra cost
-    // beyond epoll_wait itself. Only if we are still empty do we pause,
-    // and sched_yield is reserved for the tail of the budget — on a
-    // dedicated/pinned core yielding early just burns syscalls.
+    // the closed-loop client's next request without kernel sleep/wakeup cost.
+    // Stay in user space with CPU pause instead of hammering sched_yield()
+    // (16 back-to-back yields burn context-switch syscalls and spike tail latency).
     if (timeout_ms > 0 && had_events_ && spin_iters_ > 0) {
         for (int s = 0; s < spin_iters_; ++s) {
             n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
             if (n != 0) break;
-            if (s >= 16) {
-                ::sched_yield();
-            } else if (s >= 4) {
+            if (s >= 4) {
                 CHTTP_CPU_PAUSE();
             }
         }

@@ -49,6 +49,9 @@ int main() {
         int sv = std::atoi(sp);
         if (sv >= 0) cfg.epoll_spin_iters = sv;
     }
+    if (const char* pt = std::getenv("PIN_THREADS")) {
+        cfg.pin_threads = (std::atoi(pt) != 0);
+    }
 
     HttpServer server(cfg);
 

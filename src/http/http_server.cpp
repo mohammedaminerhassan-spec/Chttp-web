@@ -474,11 +474,13 @@ void HttpServer::serve_worker(Worker* w) noexcept {
             }
         }
         // Publish plain hot-path counters once per batch for stats() readers.
-        w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
-        w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
-        w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
-        w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
-        w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
+        if (nev > 0) {
+            w->total_requests.store(w->reqs_plain, std::memory_order_relaxed);
+            w->total_bytes_in.store(w->bytes_in_plain, std::memory_order_relaxed);
+            w->total_bytes_out.store(w->bytes_out_plain, std::memory_order_relaxed);
+            w->ws_messages_in.store(w->ws_in_plain, std::memory_order_relaxed);
+            w->ws_messages_out.store(w->ws_out_plain, std::memory_order_relaxed);
+        }
         // A slot may have freed (close in the batch above): drain the accept
         // backlog that EPOLLET will not re-notify for already-queued conns.
         if (w->accept_deferred && w->conn_pool.available() > 0) {
@@ -1483,36 +1485,44 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         std::size_t blen = 0;
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
                         if (CHTTP_LIKELY(blen <= body_cap)) {
-                            char numbuf[24];
-                            std::size_t numlen = 0;
-                            if (CHTTP_LIKELY(blen >= 10 && blen < 100)) {
-                                std::memcpy(numbuf, kDigits2 + blen * 2, 2);
-                                numlen = 2;
-                            } else if (blen < 10) {
-                                numbuf[0] = static_cast<char>('0' + blen);
-                                numlen = 1;
-                            } else {
-                                const auto [np, ec] = std::to_chars(numbuf, numbuf + sizeof(numbuf), blen);
-                                (void)ec;
-                                numlen = static_cast<std::size_t>(np - numbuf);
-                            }
-                            const std::size_t final_len = w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
-                            if (CHTTP_LIKELY(cork_pos + final_len <= cork_cap)) {
-                                if (CHTTP_UNLIKELY(numlen != est_digits)) {
-                                    if (numlen > est_digits) {
-                                        std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
-                                        std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
-                                    } else {
-                                        std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
-                                        std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
-                                    }
-                                    if (numlen >= 1 && numlen <= 20) {
-                                        w->tmpl_writer_digits = static_cast<std::uint8_t>(numlen);
-                                    }
-                                }
-                                copy_bytes(len_dst, numbuf, numlen);
-                                cork_pos += final_len;
+                            // Zero-temp fast path for the overwhelmingly common
+                            // steady-state 2-digit Content-Length (10..99 B).
+                            if (CHTTP_LIKELY(est_digits == 2 && blen >= 10 && blen < 100)) {
+                                std::memcpy(len_dst, kDigits2 + blen * 2, 2);
+                                cork_pos += w->tmpl_prefix_len + 2 + w->tmpl_suffix_len + blen;
                                 built_fast = true;
+                            } else {
+                                char numbuf[24];
+                                std::size_t numlen = 0;
+                                if (blen < 10) {
+                                    numbuf[0] = static_cast<char>('0' + blen);
+                                    numlen = 1;
+                                } else if (blen < 100) {
+                                    std::memcpy(numbuf, kDigits2 + blen * 2, 2);
+                                    numlen = 2;
+                                } else {
+                                    const auto [np, ec] = std::to_chars(numbuf, numbuf + sizeof(numbuf), blen);
+                                    (void)ec;
+                                    numlen = static_cast<std::size_t>(np - numbuf);
+                                }
+                                const std::size_t final_len = w->tmpl_prefix_len + numlen + w->tmpl_suffix_len + blen;
+                                if (CHTTP_LIKELY(cork_pos + final_len <= cork_cap)) {
+                                    if (CHTTP_UNLIKELY(numlen != est_digits)) {
+                                        if (numlen > est_digits) {
+                                            std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                                            std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                                        } else {
+                                            std::memmove(len_dst + numlen, suf_dst, w->tmpl_suffix_len);
+                                            std::memmove(len_dst + numlen + w->tmpl_suffix_len, body_dst, blen);
+                                        }
+                                        if (numlen >= 1 && numlen <= 20) {
+                                            w->tmpl_writer_digits = static_cast<std::uint8_t>(numlen);
+                                        }
+                                    }
+                                    copy_bytes(len_dst, numbuf, numlen);
+                                    cork_pos += final_len;
+                                    built_fast = true;
+                                }
                             }
                         }
                     }
