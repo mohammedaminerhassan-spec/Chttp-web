@@ -1981,8 +1981,20 @@ bool HttpServer::init_uring(Worker* w) noexcept {
     static_assert(alignof(Connection) >= 8, "io_uring user_data uses low 3 tag bits");
     if (w->uring) return w->uring_mode;
     auto u = std::make_unique<UringState>();
-    // Prefer modern single-issuer deferred-taskrun flags (Linux 6.1+) to cut
-    // kernel IPI/task_work overhead; fall back gracefully on older kernels.
+    // Prefer SQPOLL when explicitly requested (kernel thread submits without
+    // io_uring_enter on busy pipelines); otherwise modern single-issuer
+    // deferred-taskrun flags (Linux 6.1+). Always fall back gracefully.
+    bool ring_ready = false;
+#if defined(IORING_SETUP_SQPOLL)
+    if (cfg_.uring_sqpoll) {
+        struct io_uring_params params{};
+        params.flags = IORING_SETUP_SQPOLL;
+        params.sq_thread_idle = 2000;
+        if (::io_uring_queue_init_params(1024, &u->ring, &params) == 0) {
+            ring_ready = true;
+        }
+    }
+#endif
     unsigned uring_flags = 0;
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
     uring_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
@@ -1990,7 +2002,8 @@ bool HttpServer::init_uring(Worker* w) noexcept {
     uring_flags |= IORING_SETUP_COOP_TASKRUN;
   #endif
 #endif
-    if ((uring_flags == 0 || ::io_uring_queue_init(1024, &u->ring, uring_flags) != 0) &&
+    if (!ring_ready &&
+        (uring_flags == 0 || ::io_uring_queue_init(1024, &u->ring, uring_flags) != 0) &&
         ::io_uring_queue_init(1024, &u->ring, 0) != 0 &&
         ::io_uring_queue_init(512, &u->ring, 0) != 0) {
         return false;

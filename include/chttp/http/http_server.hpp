@@ -49,6 +49,7 @@ struct ServerConfig {
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
     int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
+    bool          uring_sqpoll     = false;          // Linux/liburing: opt-in IORING_SETUP_SQPOLL (falls back if denied)
     int           busy_poll_us     = 0;              // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only, needs CAP_NET_ADMIN)
     std::uint64_t header_timeout_ms = 10000;         // Slowloris guard: headers must complete within this (0 = off)
     std::uint64_t request_timeout_ms = 60000;        // Absolute deadline from first partial byte to complete request (0 = off)
@@ -211,9 +212,9 @@ private:
         bool                  initialized     = false;
         bool                  accept_pending  = false;
         bool                  timeout_pending = false;
-        static constexpr int  kSliceSize      = 4096;
+        static constexpr int  kSliceSize      = 8192;
         static constexpr int  kSliceCount     = 1024;
-        static constexpr int  kTxSliceSize    = 4096;
+        static constexpr int  kTxSliceSize    = 8192;
         static constexpr int  kTxSliceCount   = 1024;
         std::uint8_t*         slices          = nullptr; // lazily-touched recv slab
         std::uint8_t*         tx_slices       = nullptr; // lazily-touched send slab

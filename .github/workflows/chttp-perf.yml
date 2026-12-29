@@ -92,6 +92,58 @@ jobs:
           zig c++ -target x86_64-linux-musl -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build_musl/bench_chttp
           ls -lh benchmarks/arena/chttp/build_musl/bench_chttp
 
+      - name: Build Chttp-web static musl + PGO (experimental)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if ! command -v zig >/dev/null 2>&1; then
+            echo "zig not installed, skipping musl+PGO build"
+            exit 0
+          fi
+          PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1 || true)
+          if [[ -z "${PROFTOOL}" ]]; then
+            echo "llvm-profdata not found, skipping musl+PGO build"
+            exit 0
+          fi
+          mkdir -p benchmarks/arena/chttp/build_musl_pgo /tmp/chttp_musl_pgo
+          rm -rf /tmp/chttp_musl_pgo/* benchmarks/arena/chttp/build_musl_pgo/bench_chttp /tmp/chttp_musl.profraw
+          COMMON_FLAGS="-O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
+          CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
+          zig cc -target x86_64-linux-musl -fprofile-instr-generate -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl_pgo/yyjson.o
+          zig c++ -target x86_64-linux-musl -fprofile-instr-generate -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl_pgo/simd512.o
+          for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
+            obj="/tmp/chttp_musl_pgo/$(echo "$f" | tr '/' '_').o"
+            zig c++ -target x86_64-linux-musl -fprofile-instr-generate ${CXX_FLAGS} -c "$f" -o "$obj"
+          done
+          zig c++ -target x86_64-linux-musl -fprofile-instr-generate -static -Wl,--gc-sections /tmp/chttp_musl_pgo/*.o -pthread -o /tmp/chttp_musl_pgo/bench_train
+          LLVM_PROFILE_FILE=/tmp/chttp_musl.profraw PORT=18201 THREADS="$(nproc)" RECV_BUF=65536 SEND_BUF=65536 \
+            /tmp/chttp_musl_pgo/bench_train >/dev/null 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:18201/plaintext" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          wrk -t2 -c256 -d2s "http://127.0.0.1:18201/plaintext" >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d2s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18201/plaintext" -- /plaintext >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d2s "http://127.0.0.1:18201/json" >/dev/null 2>&1 || true
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          if [[ ! -s /tmp/chttp_musl.profraw ]]; then
+            echo "::warning::musl PGO training produced no .profraw"
+            exit 0
+          fi
+          "$PROFTOOL" merge -o /tmp/chttp_musl_pgo/default.profdata /tmp/chttp_musl.profraw
+          USE_FLAGS="-fprofile-instr-use=/tmp/chttp_musl_pgo/default.profdata -Wno-profile-instr-unprofiled"
+          rm -f /tmp/chttp_musl_pgo/*.o
+          zig cc -target x86_64-linux-musl ${USE_FLAGS} -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl_pgo/yyjson.o
+          zig c++ -target x86_64-linux-musl ${USE_FLAGS} -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl_pgo/simd512.o
+          for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
+            obj="/tmp/chttp_musl_pgo/$(echo "$f" | tr '/' '_').o"
+            zig c++ -target x86_64-linux-musl ${USE_FLAGS} ${CXX_FLAGS} -c "$f" -o "$obj"
+          done
+          zig c++ -target x86_64-linux-musl ${USE_FLAGS} -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl_pgo/*.o -pthread -o benchmarks/arena/chttp/build_musl_pgo/bench_chttp
+          ls -lh benchmarks/arena/chttp/build_musl_pgo/bench_chttp
+
       - name: Run Chttp-web Solo Matrix (Fast)
         env:
           DURATION: ${{ github.event.inputs.duration || '5s' }}
@@ -101,6 +153,7 @@ jobs:
           set -euo pipefail
           BIN_PGO="${PWD}/benchmarks/arena/chttp/build_pgo/bench_chttp"
           BIN_MUSL="${PWD}/benchmarks/arena/chttp/build_musl/bench_chttp"
+          BIN_MUSL_PGO="${PWD}/benchmarks/arena/chttp/build_musl_pgo/bench_chttp"
           THREADS="$(nproc)"
           RESULTS="${PWD}/benchmarks/arena/results_solo"
           mkdir -p "${RESULTS}"
@@ -187,9 +240,11 @@ jobs:
             echo "|---|---:|---:|---:|---:|---:|---:|---:|"
           } > "${SUMMARY}"
 
-          run_case "musl epoll (spin=32, pin=0)"    "${BIN_MUSL}" 18210 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0"
-          run_case "pgo epoll (spin=32, pin=0)"     "${BIN_PGO}"  18211 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0"
-          run_case "pgo io_uring (spin=0, pin=0)"   "${BIN_PGO}"  18212 "USE_IO_URING=1 SPIN_ITERS=0 PIN_THREADS=0"
+          run_case "musl epoll 16K/32K (spin=32)"        "${BIN_MUSL}"     18210 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0 RECV_BUF=16384 SEND_BUF=32768"
+          run_case "musl epoll 64K/64K (spin=32)"        "${BIN_MUSL}"     18211 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0 RECV_BUF=65536 SEND_BUF=65536"
+          run_case "musl+PGO epoll 64K/64K (spin=32)"    "${BIN_MUSL_PGO}" 18212 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0 RECV_BUF=65536 SEND_BUF=65536"
+          run_case "pgo epoll 64K/64K (spin=32)"         "${BIN_PGO}"      18213 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0 RECV_BUF=65536 SEND_BUF=65536"
+          run_case "pgo io_uring 8K (SQPOLL fallback)"   "${BIN_PGO}"      18214 "USE_IO_URING=1 URING_SQPOLL=1 SPIN_ITERS=0 PIN_THREADS=0"
 
           cat "${SUMMARY}"
 

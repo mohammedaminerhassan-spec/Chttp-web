@@ -45,6 +45,17 @@ int main() {
     if (const char* u = std::getenv("USE_IO_URING")) {
         cfg.use_io_uring = (std::atoi(u) != 0);
     }
+    if (const char* sq = std::getenv("URING_SQPOLL")) {
+        cfg.uring_sqpoll = (std::atoi(sq) != 0);
+    }
+    if (const char* rb = std::getenv("RECV_BUF")) {
+        int rv = std::atoi(rb);
+        if (rv >= 4096) cfg.recv_buf_size = static_cast<std::size_t>(rv);
+    }
+    if (const char* sb = std::getenv("SEND_BUF")) {
+        int sv = std::atoi(sb);
+        if (sv >= 4096) cfg.send_buf_size = static_cast<std::size_t>(sv);
+    }
     if (const char* sp = std::getenv("SPIN_ITERS")) {
         int sv = std::atoi(sp);
         if (sv >= 0) cfg.epoll_spin_iters = sv;
