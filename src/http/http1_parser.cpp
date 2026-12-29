@@ -88,73 +88,9 @@ struct HeaderLineScan {
     bool        bad = false;
 };
 
-struct HeaderValueScan {
-    const char* cr  = nullptr;
-    bool        bad = false;
-};
-
-// Single-pass header-value scan (used when ':' is already known, e.g. Host:).
-// Only checks for CR/LF/NUL — skips colon matching entirely.
-CHTTP_FORCE_INLINE HeaderValueScan scan_header_value(const char* p, const char* end) noexcept {
-    HeaderValueScan r;
-    const std::size_t len = static_cast<std::size_t>(end - p);
-    std::size_t i = 0;
-#if defined(__AVX2__)
-    if (len >= 32) {
-        const __m256i vcr  = _mm256_set1_epi8('\r');
-        const __m256i vlf  = _mm256_set1_epi8('\n');
-        const __m256i vnul = _mm256_set1_epi8('\0');
-        while (i + 32 <= len) {
-            const __m256i chunk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
-            const unsigned crm = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vcr)));
-            const unsigned spc = crm |
-                static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vlf))) |
-                static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vnul)));
-            if (spc != 0) {
-                const std::size_t first = static_cast<std::size_t>(std::countr_zero(spc));
-                if ((crm & (1u << first)) != 0) {
-                    r.cr = p + i + first;
-                    return r;
-                }
-                r.bad = true;
-                return r;
-            }
-            i += 32;
-        }
-    }
-#endif
-#if defined(__SSE2__)
-    if (i + 16 <= len) {
-        const __m128i vcr  = _mm_set1_epi8('\r');
-        const __m128i vlf  = _mm_set1_epi8('\n');
-        const __m128i vnul = _mm_set1_epi8('\0');
-        while (i + 16 <= len) {
-            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-            const unsigned crm = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcr)));
-            const unsigned spc = crm |
-                static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vlf))) |
-                static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vnul)));
-            if (spc != 0) {
-                const std::size_t first = static_cast<std::size_t>(std::countr_zero(spc));
-                if ((crm & (1u << first)) != 0) {
-                    r.cr = p + i + first;
-                    return r;
-                }
-                r.bad = true;
-                return r;
-            }
-            i += 16;
-        }
-    }
-#endif
-    for (; i < len; ++i) {
-        const char c = p[i];
-        if (c == '\r') { r.cr = p + i; return r; }
-        if (CHTTP_UNLIKELY(c == '\n' || c == '\0')) { r.bad = true; return r; }
-    }
-    return r;
-}
-
+// Host already has a known colon. Skip colon matching while retaining
+// identical field-byte checks for full and incremental requests.
+template<bool FindColon = true>
 CHTTP_FORCE_INLINE HeaderLineScan scan_header_line(const char* p, const char* end) noexcept {
     HeaderLineScan r;
     const std::size_t len = static_cast<std::size_t>(end - p);
@@ -171,7 +107,7 @@ CHTTP_FORCE_INLINE HeaderLineScan scan_header_line(const char* p, const char* en
             const auto allowed = _mm256_or_si256(printable, _mm256_cmpeq_epi8(chunk, tab));
             const unsigned spc = ~static_cast<unsigned>(_mm256_movemask_epi8(allowed));
             const unsigned stop = spc | static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, del)));
-            const unsigned cm = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vcol)));
+            const unsigned cm = FindColon ? static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vcol))) : 0u;
             if (stop != 0) {
                 const std::size_t first = static_cast<std::size_t>(std::countr_zero(stop));
                 if (p[i + first] == '\r') {
@@ -204,7 +140,7 @@ CHTTP_FORCE_INLINE HeaderLineScan scan_header_line(const char* p, const char* en
             const auto allowed = _mm_or_si128(printable, _mm_cmpeq_epi8(chunk, tab));
             const unsigned spc = ~static_cast<unsigned>(_mm_movemask_epi8(allowed)) & 0xffffu;
             const unsigned stop = spc | static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, del)));
-            const unsigned cm = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcol)));
+            const unsigned cm = FindColon ? static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vcol))) : 0u;
             if (stop != 0) {
                 const std::size_t first = static_cast<std::size_t>(std::countr_zero(stop));
                 if (p[i + first] == '\r') {
@@ -230,7 +166,7 @@ CHTTP_FORCE_INLINE HeaderLineScan scan_header_line(const char* p, const char* en
             else r.bad = true;
             return r;
         }
-        if (c == ':' && !r.colon) r.colon = p + i;
+        if (FindColon && c == ':' && !r.colon) r.colon = p + i;
     }
     return r;
 }
@@ -423,7 +359,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
         // Host has a known colon, so only scan the value for the first
         // control byte. The scalar tail also handles short split reads.
         if (CHTTP_LIKELY(end - p >= 7 && is_host_colon(p))) {
-            const auto scan = scan_header_value(p + 5, end);
+            const auto scan = scan_header_line<false>(p + 5, end);
             if (CHTTP_UNLIKELY(scan.bad)) return ParseResult::Error;
             const char* nl = scan.cr;
             if (CHTTP_UNLIKELY(!nl)) {

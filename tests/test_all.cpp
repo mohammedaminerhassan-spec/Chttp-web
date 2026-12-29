@@ -323,6 +323,10 @@ static void test_http1_validation_boundaries() {
             CHECK(Http1Parser::parse_request(wire, req, used) == expected);
             Http1Parser::IncrementalState state;
             CHECK(Http1Parser::parse_request_incremental(wire, req, used, state) == expected);
+            const auto host = "GET / HTTP/1.1\r\nHost: " + line.substr(5) + "\r\n";
+            CHECK(Http1Parser::parse_request(host, req, used) == expected);
+            Http1Parser::IncrementalState host_state;
+            CHECK(Http1Parser::parse_request_incremental(host, req, used, host_state) == expected);
             HttpResponseView resp;
             CHECK(Http1Parser::parse_response("HTTP/1.1 200 OK\r\n" + line + "\r\n", resp, used) == expected);
         }
@@ -855,6 +859,27 @@ static void test_router() {
 }
 
 static void test_json() {
+    auto exact = [](std::string_view expected, auto emit) {
+        char buf[64];
+        for (auto cap : {expected.size(), expected.size() - 1}) {
+            buf[cap] = '#';
+            json::JsonWriter writer(buf, cap);
+            emit(writer);
+            CHECK(buf[cap] == '#');
+            CHECK(writer.overflow() == (cap < expected.size()));
+            if (!writer.overflow()) CHECK(writer.view() == expected);
+        }
+    };
+    exact("7", [](auto& w) { w.val_int(7); });
+    exact("0", [](auto& w) { w.val_uint(0); });
+    exact("-100", [](auto& w) { w.val_int(-100); });
+    exact("123", [](auto& w) { w.val_uint(123); });
+    exact("1.5", [](auto& w) { w.val_double(1.5); });
+    exact(R"({"k":"v"})", [](auto& w) {
+        w.begin_object(); w.key_raw("k"); w.val_string_raw("v"); w.end_object();
+    });
+    exact(R"("")", [](auto& w) { w.val_string(""); });
+
     char jbuf[512];
     json::JsonWriter w(jbuf, sizeof(jbuf));
     w.begin_object();
@@ -1057,6 +1082,13 @@ static void test_http_client_features() {
         if (req.get_header("X-Test") == "v1") res.text("hdr-ok");
         else res.text("hdr-missing", 400);
     });
+    server.router().get("/custom", [](const HttpRequest&, Response& res) {
+        res.json_write([](void*, char* dst, std::size_t cap, std::size_t& len) noexcept {
+            len = 2;
+            if (cap >= len) std::memcpy(dst, "{}", len);
+        });
+        res.content_type = "application/problem+json";
+    });
     server.router().get("/bigjson", [](const HttpRequest&, Response& res) {
         // 100 KB body via json_write: exceeds the cork buffer, must fall back
         // to materialized owned storage + generic builder (never 500/empty).
@@ -1102,6 +1134,10 @@ static void test_http_client_features() {
     // json_write overflow: 100 KB body must materialize and arrive intact.
     {
         HttpClient client(5000);
+        auto custom = client.get(urlbase + "/custom");
+        CHECK(custom.ok && custom.body == "{}");
+        auto head = client.head(urlbase + "/custom");
+        CHECK(head.ok && head.body.empty() && head.raw_headers.find("Content-Length: 2") != std::string::npos);
         auto r = client.get(urlbase + "/bigjson");
         CHECK(r.ok && r.status_code == 200 && r.body.size() == 100011u);
         CHECK(r.body.starts_with("{\"data\":\"aaaaaaaa"));
@@ -1371,15 +1407,19 @@ static void test_http_header_size_one_read() {
     cfg.max_header_size = 64;
 
     HttpServer server(cfg);
-    server.router().get("/", [](const HttpRequest&, Response& res) { res.text("should-not-run"); });
+    int hits = 0, middleware = 0;
+    server.router().use([&](const HttpRequest&, Response&) { ++middleware; return true; });
+    server.router().get("/:id", [&](const HttpRequest& req, Response& res) {
+        res.text(std::to_string(++hits) + std::string(req.param("id")) + std::string(req.get_header("Host")));
+    });
     CHECK(server.bind());
     if (!server.bound_port()) return;
     CHECK(server.start_async());
 
-    auto expect_431 = [&](const std::string& request) {
+    auto exchange = [&](const std::string& request) {
         TcpSocket client = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000, false);
         CHECK(client.valid());
-        if (!client.valid()) return;
+        if (!client.valid()) return std::string{};
         client.set_recv_timeout_ms(3000);
         std::size_t sent_total = 0;
         while (sent_total < request.size()) {
@@ -1393,13 +1433,16 @@ static void test_http_header_size_one_read() {
         }
         std::string response;
         std::uint8_t buf[512];
-        for (int i = 0; i < 10 && response.find("\r\n\r\n") == std::string::npos; ++i) {
+        for (int i = 0; i < 10; ++i) {
             std::size_t got = 0;
             const IoResult rr = client.recv_some(buf, sizeof(buf), got);
             if (rr != IoResult::Ok || got == 0) break;
             response.append(reinterpret_cast<const char*>(buf), got);
         }
-        CHECK(response.starts_with("HTTP/1.1 431"));
+        return response;
+    };
+    auto expect_431 = [&](const std::string& request) {
+        CHECK(exchange(request).starts_with("HTTP/1.1 431"));
     };
 
     // Fully buffered request: the Complete parser path must enforce the cap.
@@ -1408,7 +1451,21 @@ static void test_http_header_size_one_read() {
     // than accepting max_body + max_header_size bytes of oversized headers.
     expect_431("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nX-Pad: " +
                std::string(100, 'a') + "\r\n\r\n");
+    const std::string get = "GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+    auto wire = exchange(get + get + "GET /a HTTP/1.1\r\nHost: y\r\n\r\n" +
+                         "GET /b HTTP/1.1\r\nHost: y\r\n\r\n" +
+                         "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: " + std::string(100, 'a') + "\r\n\r\n");
     server.stop();
+    CHECK(hits == 4 && middleware == 4);
+    std::string_view rest = wire;
+    for (auto expected : {"1ax", "2ax", "3ay", "4by", "Request Header Fields Too Large"}) {
+        HttpResponseView response;
+        std::size_t used = 0;
+        CHECK(Http1Parser::parse_response(rest, response, used) == ParseResult::Complete);
+        CHECK(response.body == expected);
+        rest.remove_prefix(used);
+    }
+    CHECK(rest.empty());
 }
 
 static void test_static_files_and_middleware() {

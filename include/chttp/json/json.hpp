@@ -126,9 +126,7 @@ public:
     // Fast path for trusted literal keys containing no quote/backslash/control chars.
     CHTTP_FORCE_INLINE void key_raw(std::string_view k) noexcept {
         maybe_comma();
-        put_char('"');
-        if (!k.empty()) put_raw(k.data(), k.size());
-        put_raw("\":", 2);
+        write_quoted<true>(k);
         comma_ = false;
     }
 
@@ -140,9 +138,7 @@ public:
 
     CHTTP_FORCE_INLINE void val_string_raw(std::string_view v) noexcept {
         maybe_comma();
-        put_char('"');
-        if (!v.empty()) put_raw(v.data(), v.size());
-        put_char('"');
+        write_quoted<false>(v);
         comma_ = true;
     }
 
@@ -168,7 +164,7 @@ public:
     CHTTP_FORCE_INLINE void val_int(std::int64_t v) noexcept {
         maybe_comma();
         if (CHTTP_LIKELY(v >= 0 && v < 100)) {
-            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            if (CHTTP_UNLIKELY(cap_ - pos_ < (v < 10 ? 1u : 2u))) { overflow_ = true; return; }
             if (v < 10) {
                 dst_[pos_++] = static_cast<char>('0' + v);
             } else {
@@ -178,7 +174,7 @@ public:
             comma_ = true;
             return;
         }
-        if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) { overflow_ = true; return; }
+        if (CHTTP_UNLIKELY(pos_ == cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
         if (ec == std::errc{}) pos_ = static_cast<std::size_t>(ptr - dst_);
         else overflow_ = true;
@@ -188,7 +184,7 @@ public:
     CHTTP_FORCE_INLINE void val_uint(std::uint64_t v) noexcept {
         maybe_comma();
         if (CHTTP_LIKELY(v < 100)) {
-            if (CHTTP_UNLIKELY(pos_ + 2 > cap_)) { overflow_ = true; return; }
+            if (CHTTP_UNLIKELY(cap_ - pos_ < (v < 10 ? 1u : 2u))) { overflow_ = true; return; }
             if (v < 10) {
                 dst_[pos_++] = static_cast<char>('0' + v);
             } else {
@@ -198,7 +194,7 @@ public:
             comma_ = true;
             return;
         }
-        if (CHTTP_UNLIKELY(pos_ + 24 > cap_)) { overflow_ = true; return; }
+        if (CHTTP_UNLIKELY(pos_ == cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
         if (ec == std::errc{}) pos_ = static_cast<std::size_t>(ptr - dst_);
         else overflow_ = true;
@@ -208,7 +204,7 @@ public:
     CHTTP_FORCE_INLINE void val_double(double v) noexcept {
         if (CHTTP_UNLIKELY(!std::isfinite(v))) { val_null(); return; }
         maybe_comma();
-        if (CHTTP_UNLIKELY(pos_ + 32 > cap_)) { overflow_ = true; return; }
+        if (CHTTP_UNLIKELY(pos_ == cap_)) { overflow_ = true; return; }
         const auto [ptr, ec] = std::to_chars(dst_ + pos_, dst_ + cap_, v);
         if (ec == std::errc{}) pos_ = static_cast<std::size_t>(ptr - dst_);
         else overflow_ = true;
@@ -240,7 +236,7 @@ private:
     }
 
     CHTTP_FORCE_INLINE void put_raw(const char* s, std::size_t n) noexcept {
-        if (CHTTP_UNLIKELY(pos_ + n > cap_)) { overflow_ = true; return; }
+        if (CHTTP_UNLIKELY(n > cap_ - pos_)) { overflow_ = true; return; }
         char* dst = dst_ + pos_;
         // Overlapping-word inline copy for short keys/values (zero byte loop for >=4 B).
         if (CHTTP_LIKELY(n <= 32)) {
@@ -283,16 +279,32 @@ private:
         if (comma_) put_char(',');
     }
 
+    // Reserve quotes, payload and optional colon in one bounds check.
+    template<bool Key>
+    CHTTP_FORCE_INLINE void write_quoted(std::string_view value) noexcept {
+        constexpr std::size_t overhead = Key ? 3 : 2;
+        const auto remaining = cap_ - pos_;
+        if (CHTTP_UNLIKELY(remaining < overhead || value.size() > remaining - overhead)) {
+            overflow_ = true;
+            return;
+        }
+        char* out = dst_ + pos_;
+        out[0] = '"';
+        if (!value.empty()) std::memcpy(out + 1, value.data(), value.size());
+        out[value.size() + 1] = '"';
+        if constexpr (Key) out[value.size() + 2] = ':';
+        pos_ += value.size() + overhead;
+    }
+
     CHTTP_FORCE_INLINE void write_escaped_string(std::string_view sv) noexcept {
-        put_char('"');
         const char* data = sv.data();
         const std::size_t len = sv.size();
         const std::size_t first_esc = simd::find_json_escape_needed(data, len);
         if (CHTTP_LIKELY(first_esc == len)) {
-            if (len > 0) put_raw(data, len);
-            put_char('"');
+            write_quoted<false>(sv);
             return;
         }
+        put_char('"');
         // Slow path: copy safe prefix then escape remaining chars
         if (first_esc > 0) put_raw(data, first_esc);
         write_escaped_slow(data + first_esc, len - first_esc);
