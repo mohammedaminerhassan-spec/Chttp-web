@@ -142,7 +142,7 @@ jobs:
             local extra_env="$4"
 
             if [[ ! -x "${bin}" ]]; then
-              echo "| **${label}** | _skipped_ | - | - | - | - | - | - |" >> "${SUMMARY}"
+              echo "| **${label}** | _skipped_ | - | - | - | - | - | - | - | - |" >> "${SUMMARY}"
               return
             fi
 
@@ -154,7 +154,7 @@ jobs:
               sleep 0.1
             done
             if ! kill -0 "${pid}" 2>/dev/null; then
-              echo "| **${label}** | _failed_ | - | - | - | - | - | - |" >> "${SUMMARY}"
+              echo "| **${label}** | _failed_ | - | - | - | - | - | - | - | - |" >> "${SUMMARY}"
               return
             fi
 
@@ -180,25 +180,29 @@ jobs:
             local pt="${RESULTS}/pt_${port}.txt"
             local pp="${RESULTS}/pp_${port}.txt"
             local js="${RESULTS}/js_${port}.txt"
+            local jp="${RESULTS}/jp_${port}.txt"
             wrk --latency -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" "http://127.0.0.1:${port}/plaintext" > "${pt}" 2>&1
             wrk -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" -s benchmarks/arena/pipeline.lua "http://127.0.0.1:${port}/plaintext" -- /plaintext > "${pp}" 2>&1
-            wrk -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" "http://127.0.0.1:${port}/json" > "${js}" 2>&1
+            wrk --latency -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" "http://127.0.0.1:${port}/json" > "${js}" 2>&1
+            wrk -t"${WRK_THREADS}" -c"${CONNS}" -d"${DURATION}" -s benchmarks/arena/pipeline.lua "http://127.0.0.1:${port}/json" -- /json > "${jp}" 2>&1
 
             kill "${pid}" 2>/dev/null || true
             wait "${pid}" 2>/dev/null || true
             wait "${mon}" 2>/dev/null || true
 
-            local pt_rps pt_lat pt_p99 pp_rps js_rps peak_kb idle_mb peak_mb
+            local pt_rps pt_lat pt_p99 pp_rps js_rps js_p99 jp_rps peak_kb idle_mb peak_mb
             pt_rps="$(awk '/Requests\/sec:/ {print $2}' "${pt}" | tail -n1)"
             pt_lat="$(awk '/Latency / {print $2}' "${pt}" | head -n1)"
             pt_p99="$(awk '/99%/ {print $2}' "${pt}" | head -n1)"
             pp_rps="$(awk '/Requests\/sec:/ {print $2}' "${pp}" | tail -n1)"
             js_rps="$(awk '/Requests\/sec:/ {print $2}' "${js}" | tail -n1)"
+            js_p99="$(awk '$1 == "99%" {print $2; exit}' "${js}")"
+            jp_rps="$(awk '/Requests\/sec:/ {print $2}' "${jp}" | tail -n1)"
             peak_kb="$(cat "${peak_file}" 2>/dev/null || echo "${idle_kb}")"
             idle_mb="$(awk "BEGIN {printf \"%.2f\", ${idle_kb:-0}/1024}")"
             peak_mb="$(awk "BEGIN {printf \"%.2f\", ${peak_kb:-0}/1024}")"
 
-            echo "| **${label}** | ${pt_rps:-0} | ${pt_lat:-0} | ${pt_p99:-0} | ${pp_rps:-0} | ${js_rps:-0} | ${idle_mb} MB | ${peak_mb} MB |" >> "${SUMMARY}"
+            echo "| **${label}** | ${pt_rps:-0} | ${pt_lat:-0} | ${pt_p99:-0} | ${pp_rps:-0} | ${js_rps:-0} | ${js_p99:-n/a} | ${jp_rps:-0} | ${idle_mb} MB | ${peak_mb} MB |" >> "${SUMMARY}"
           }
 
           {
@@ -207,8 +211,8 @@ jobs:
             echo "- **Host CPUs**: \`${THREADS}\` cores (\`${CPU_MODEL}\`)"
             echo "- **Config**: \`CONNS=${CONNS}\`, \`DURATION=${DURATION}\`, \`WRK_THREADS=${WRK_THREADS}\`"
             echo ""
-            echo "| Mode | Plaintext RPS | Avg Latency | P99 Latency | Pipelined x16 RPS | JSON RPS | Idle RSS | Peak RSS |"
-            echo "|---|---:|---:|---:|---:|---:|---:|---:|"
+            echo "| Mode | Plaintext RPS | Avg Latency | P99 Latency | Plaintext x16 RPS | JSON RPS | JSON P99 | JSON x16 RPS | Idle RSS | Peak RSS |"
+            echo "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
           } > "${SUMMARY}"
 
           run_case "musl epoll 64K/64K (spin=32)"        "${BIN_MUSL}"     18210 "USE_IO_URING=0 SPIN_ITERS=32 PIN_THREADS=0 RECV_BUF=65536 SEND_BUF=65536"
