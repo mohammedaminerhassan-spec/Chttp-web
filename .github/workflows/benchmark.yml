@@ -188,7 +188,7 @@ jobs:
             libboost-all-dev libhwloc-dev liblz4-dev libfmt-dev libc-ares-dev \
             libgnutls28-dev libyaml-cpp-dev libsctp-dev libcrypto++-dev \
             libprotobuf-dev protobuf-compiler ragel xfslibs-dev libnuma-dev \
-            systemtap-sdt-dev lksctp-tools python3
+            systemtap-sdt-dev lksctp-tools liblttng-ust-dev python3
           mkdir -p benchmarks/arena/deps
           if [ ! -d benchmarks/arena/deps/seastar ]; then
             git clone --depth 1 https://github.com/scylladb/seastar.git benchmarks/arena/deps/seastar
@@ -197,7 +197,7 @@ jobs:
             -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSeastar_APPS=OFF -DSeastar_DEMOS=OFF -DSeastar_DOCS=OFF \
             -DSeastar_TESTING=OFF -DSeastar_DPDK=OFF -DSeastar_IO_URING=ON \
-            -DSeastar_CXX_DIALECT=gnu++20
+            -DSeastar_CXX_DIALECT=gnu++20 -DSeastar_LTTNG=OFF
           cmake --build benchmarks/arena/deps/seastar/build --parallel
           sudo cmake --install benchmarks/arena/deps/seastar/build
           sudo ldconfig
