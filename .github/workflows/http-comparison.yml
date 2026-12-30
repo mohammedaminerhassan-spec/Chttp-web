@@ -71,13 +71,15 @@ jobs:
               grep -qi '^Date: ' "$RUNNER_TEMP/headers"
             fi
             wrk -t2 -c256 -d2s "$url/plaintext" >/dev/null
-            for kind in plain pipeline json; do
+            for kind in plain-32 plain pipeline json; do
               local -a args=()
               local path=plaintext
+              local conns=256
+              if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
               echo "RESULT $version $spin $mode $kind"
-              wrk -t2 -c256 -d5s --latency "${args[@]}" "$url/$path" | tee "$RUNNER_TEMP/wrk"
+              wrk -t2 -c"$conns" -d5s --latency "${args[@]}" "$url/$path" | tee "$RUNNER_TEMP/wrk"
               if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$RUNNER_TEMP/wrk"; then exit 1; fi
             done
             kill "$pid"

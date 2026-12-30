@@ -1504,6 +1504,27 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             router_.dispatch(entry, req, resp);
         }
 
+        // Never serialize an invalid field or a second framing header. Close
+        // after the error so a pipelined peer cannot misinterpret the stream.
+        bool valid_fields = true;
+        if (CHTTP_UNLIKELY(resp.content_type.data() != resp.ct_ptr_)) {
+            valid_fields = Http1Parser::valid_response_field({"Content-Type", resp.content_type});
+        }
+        if (CHTTP_UNLIKELY(!resp.extra_headers.empty())) {
+            for (const auto& field : resp.extra_headers) {
+                if (!Http1Parser::valid_response_field(field)) {
+                    valid_fields = false;
+                    break;
+                }
+            }
+        }
+        if (CHTTP_UNLIKELY(!valid_fields)) {
+            resp.reset();
+            resp.text("Internal Server Error", 500);
+            req.keep_alive = false;
+            w->get_size = 0;
+        }
+
         // HEAD: Content-Length announces the would-be body size, no body sent.
         const bool head_request = req.method == HttpMethod::HEAD;
         std::string_view full_body;

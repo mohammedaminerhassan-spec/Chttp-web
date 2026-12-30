@@ -1072,6 +1072,10 @@ static void test_server_and_client_loopback() {
         res.text(req.query);
         if (req.query != "c") res.extra_headers.push_back({"X-Key", req.query});
     });
+    server.router().get("/bad-header", [](const HttpRequest&, Response& res) {
+        res.text("unsafe");
+        res.extra_headers.push_back({"X-Key", "v\r\nX-Injected: 1"});
+    });
 
     CHECK(server.bind());
     const std::uint16_t port = server.bound_port();
@@ -1106,6 +1110,12 @@ static void test_server_and_client_loopback() {
             CHECK(reply.raw_headers.find(std::string("X-Key: ") + value + "\r\n") != std::string::npos);
         }
     }
+    const auto invalid = client.get(base + "/bad-header");
+    CHECK(invalid.status_code == 500 && invalid.raw_headers.find("X-Injected") == std::string::npos);
+    CHECK(invalid.raw_headers.find("Connection: close") != std::string::npos);
+    CHECK(!Http1Parser::valid_response_field({"Content-Length", "1"}));
+    CHECK(!Http1Parser::valid_response_field({"tRansfer-Encoding", "chunked"}));
+    CHECK(!Http1Parser::valid_response_field({"Bad Name", "v"}));
     std::printf("  Idle Connection struct : %zu bytes (was ~40 KB!)\n", st.conn_struct_size);
     server.stop();
 }

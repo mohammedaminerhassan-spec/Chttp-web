@@ -23,6 +23,9 @@ enum class ParseResult : std::int8_t {
 // ============================================================================
 class Http1Parser {
 public:
+    // Validate handler-provided HTTP/1.x fields before serializing them.
+    [[nodiscard]] static bool valid_response_field(const Header& field) noexcept;
+
     // Parse HTTP/1.x request headers + optional body.
     // On Complete, `consumed` receives total bytes consumed (headers + body).
     [[nodiscard]] static ParseResult parse_request(std::string_view buf, HttpRequest& out,

@@ -233,6 +233,14 @@ CHTTP_FORCE_INLINE bool parse_size_hex(std::string_view sv, std::size_t& out) no
 
 } // namespace
 
+bool Http1Parser::valid_response_field(const Header& field) noexcept {
+    if (field.name.empty() || has_invalid_header_name_char(field.name) ||
+        has_invalid_header_value_char(field.value)) return false;
+    // The HTTP/1.x serializer owns message framing.
+    return !simd::eq_icase_lower_lit(field.name, "content-length") &&
+           !simd::eq_icase_lower_lit(field.name, "transfer-encoding");
+}
+
 // ============================================================================
 // Single-Pass Zero-Copy SIMD HTTP/1.1 Request Parser
 // ----------------------------------------------------------------------------
