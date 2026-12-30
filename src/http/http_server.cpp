@@ -170,21 +170,12 @@ CHTTP_FORCE_INLINE bool header_has_token_icase(std::string_view val, std::string
     return false;
 }
 
-// Word-at-a-time equality of a string_view against a string literal.
-template <std::size_t N>
-CHTTP_FORCE_INLINE bool ct_eq(std::string_view sv, const char (&lit)[N]) noexcept {
-    if (CHTTP_UNLIKELY(sv.size() != N - 1)) return false;
-    std::size_t i = 0;
-    for (; i + 8 <= N - 1; i += 8) {
-        std::uint64_t a = 0, b = 0;
-        std::memcpy(&a, sv.data() + i, 8);
-        std::memcpy(&b, lit + i, 8);
-        if (a != b) return false;
-    }
-    for (; i < N - 1; ++i) {
-        if (sv[i] != lit[i]) return false;
-    }
-    return true;
+CHTTP_FORCE_INLINE int template_kind(std::string_view type) noexcept {
+    if (type.size() == sizeof(Response::kCtTextPlain) - 1 &&
+        (type.data() == Response::kCtTextPlain || type == Response::kCtTextPlain)) return 0;
+    if (type.size() == sizeof(Response::kCtAppJson) - 1 &&
+        (type.data() == Response::kCtAppJson || type == Response::kCtAppJson)) return 1;
+    return -1;
 }
 
 } // namespace
@@ -1004,6 +995,7 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
     Worker* w = conn->worker;
 
     if ((events & kClientRead) && !conn->read_paused && conn->state != ConnState::Closing) {
+        std::size_t bytes_this_turn = 0;
         // A short TCP read drains the available bytes. A FIN arriving later
         // generates its own edge. If FIN was already reported, drain to EOF.
         for (;;) {
@@ -1021,6 +1013,10 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
                 }
                 if (conn->state == ConnState::Closing || conn->read_paused) break;
                 if (nread < w->recv_buf.size() && !(events & kEvReadClosed)) break;
+                // A constantly readable socket must yield to other connections
+                // and timers. Keep draining if the readiness recheck fails.
+                bytes_this_turn += nread;
+                if (bytes_this_turn >= 64 * 1024 && w->loop.rearm_handle(conn->loop_handle)) break;
             } else if (r == IoResult::WouldBlock) {
                 break;
             } else {
@@ -1504,13 +1500,17 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             router_.dispatch(entry, req, resp);
         }
 
-        // Never serialize an invalid field or a second framing header. Close
-        // after the error so a pipelined peer cannot misinterpret the stream.
-        bool valid_fields = true;
-        if (CHTTP_UNLIKELY(resp.content_type.data() != resp.ct_ptr_)) {
-            valid_fields = Http1Parser::valid_response_field({"Content-Type", resp.content_type});
-        }
-        if (CHTTP_UNLIKELY(!resp.extra_headers.empty())) {
+        const int kind = template_kind(resp.content_type);
+        const bool single_extra = req.keep_alive && resp.extra_headers.size() == 1 &&
+            resp.extra_headers[0].name.size() <= 24 &&
+            resp.extra_headers[0].value.size() <= 24 - resp.extra_headers[0].name.size();
+        const bool cached_extra = single_extra && kind >= 0 &&
+            w->templates[kind][true].matches_extra(resp.extra_headers[0]);
+
+        // A changed field must pass validation before it can enter the template.
+        bool valid_fields = kind >= 0 ||
+            Http1Parser::valid_response_field({"Content-Type", resp.content_type});
+        if (!resp.extra_headers.empty() && !cached_extra) {
             for (const auto& field : resp.extra_headers) {
                 if (!Http1Parser::valid_response_field(field)) {
                     valid_fields = false;
@@ -1535,21 +1535,9 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
         bool built_fast = false;
 
-        // A short extra header fits in the existing suffix on keep-alive.
-        // Compare its bytes on every use, including middleware-generated values.
-        const bool single_extra = req.keep_alive && resp.extra_headers.size() == 1 &&
-            resp.extra_headers[0].name.size() <= 24 &&
-            resp.extra_headers[0].value.size() <= 24 - resp.extra_headers[0].name.size();
         // Header prefix/suffix are strictly synced to DateCache::current_sec().
         if (CHTTP_LIKELY(resp.status_code == 200 && (resp.extra_headers.empty() || single_extra) &&
                          !head_request && !resp.content_length_override.has_value())) {
-            int kind = (resp.content_type.data() == resp.ct_ptr_) ? static_cast<int>(resp.ct_kind_) : -1;
-            if (CHTTP_UNLIKELY(kind < 0)) {
-                kind = ct_eq(resp.content_type, "text/plain; charset=utf-8") ? 0
-                     : ct_eq(resp.content_type, "application/json")        ? 1 : -1;
-            } else if (kind > 1 || resp.content_type.size() != (kind == 0 ? sizeof(Response::kCtTextPlain) - 1 : sizeof(Response::kCtAppJson) - 1)) {
-                kind = -1;
-            }
             if (CHTTP_LIKELY(kind >= 0)) {
                 auto& tmpl = w->templates[kind][req.keep_alive];
                 if (CHTTP_UNLIKELY(date_sec != tmpl.date_sec || !tmpl.prefix_len)) {
@@ -1560,32 +1548,28 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     tb.write_raw(resp.content_type);
                     tb.write_raw("\r\nContent-Length: ", 18);
                     tmpl.prefix_len = tb.size();
-                    tmpl.suffix_len = req.keep_alive ? 4 : 23;
-                    if (req.keep_alive) {
-                        std::memcpy(tmpl.suffix, "\r\n\r\n", 4);
-                    } else {
+                    if (!req.keep_alive) {
+                        tmpl.suffix_len = 23;
                         std::memcpy(tmpl.suffix, "\r\nConnection: close\r\n\r\n", 23);
                     }
                     tmpl.date_sec      = date_sec;
                     tmpl.full_body_len = static_cast<std::size_t>(-1);
                 }
                 if (single_extra) {
-                    const Header& h = resp.extra_headers[0];
-                    const std::size_t size = 8 + h.name.size() + h.value.size();
-                    if (tmpl.suffix_len != size ||
-                        std::string_view(tmpl.suffix + 2, h.name.size()) != h.name ||
-                        std::string_view(tmpl.suffix + 4 + h.name.size(), h.value.size()) != h.value ||
-                        std::string_view(tmpl.suffix + 2 + h.name.size(), 2) != ": ") {
+                    if (!cached_extra) {
+                        const Header& h = resp.extra_headers[0];
                         Http1Builder suffix(tmpl.suffix, sizeof(tmpl.suffix));
                         suffix.write_raw("\r\n", 2);
                         suffix.write_header(h.name, h.value);
                         suffix.write_raw("\r\n", 2);
                         tmpl.suffix_len = suffix.size();
+                        tmpl.extra_name_len = static_cast<std::uint8_t>(h.name.size());
                         tmpl.full_body_len = static_cast<std::size_t>(-1);
                     }
                 } else if (req.keep_alive && tmpl.suffix_len != 4) {
                     std::memcpy(tmpl.suffix, "\r\n\r\n", 4);
                     tmpl.suffix_len = 4;
+                    tmpl.extra_name_len = 0;
                     tmpl.full_body_len = static_cast<std::size_t>(-1);
                 }
                 if (resp.body_writer != nullptr) {

@@ -129,11 +129,20 @@ bool EventLoop::modify_handle(std::uint64_t handle, std::uint32_t events) noexce
     FdEntry* e = lookup(handle);
     if (!e) return false;
     if (e->events == events) return true; // skip redundant syscall
+    return update_interest(handle, *e, events);
+}
+
+bool EventLoop::rearm_handle(std::uint64_t handle) noexcept {
+    FdEntry* e = lookup(handle);
+    return e && update_interest(handle, *e, e->events);
+}
+
+bool EventLoop::update_interest(std::uint64_t handle, FdEntry& entry, std::uint32_t events) noexcept {
     epoll_event ev{};
     ev.data.u64 = handle;
     ev.events = epoll_mask(events);
-    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, e->fd, &ev) != 0) return false;
-    e->events = events;
+    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, entry.fd, &ev) != 0) return false;
+    entry.events = events;
     return true;
 }
 
@@ -158,22 +167,20 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
     static constexpr int kMaxEvents = 256;
     epoll_event evs[kMaxEvents];
     int n = 0;
-    // Spin-before-block (adaptive): a few plain non-blocking rechecks catch
-    // the closed-loop client's next request without kernel sleep/wakeup cost.
-    // Stay in user space with CPU pause instead of hammering sched_yield()
-    // (16 back-to-back yields burn context-switch syscalls and spike tail latency).
-    if (timeout_ms > 0 && had_events_ && spin_iters_ > 0) {
-        for (int s = 0; s < spin_iters_; ++s) {
+    // Earn extra nonblocking probes when they actually find work. After a
+    // miss, back off so an idle worker gives the CPU to other runnable tasks.
+    if (timeout_ms > 0 && spin_budget_ > 0) {
+        for (int s = 0; s < spin_budget_; ++s) {
             n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, 0);
             if (n != 0) break;
-            if (s >= 4) {
-                CHTTP_CPU_PAUSE();
-            }
+            if (s >= 4) CHTTP_CPU_PAUSE();
         }
+        if (n == 0) spin_budget_ /= 2;
     }
     if (n == 0) n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
     if (n < 0 && errno == EINTR) n = 0;
-    had_events_ = n > 0;
+    if (n <= 0) spin_budget_ = 0;
+    else if (spin_budget_ < spin_iters_) ++spin_budget_;
     if (n > 0) {
         // Dispatch directly from the kernel array. The handle embedded in
         // each event is revalidated against the slot table, which guards

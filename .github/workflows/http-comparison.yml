@@ -7,7 +7,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '257fe46f93fc0a4d0440ca527717d99ad52c9645'
+        default: '3c54b2ef6c85ad789e5601d71969b3ea51388edc'
 
 permissions:
   contents: read
@@ -19,7 +19,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '257fe46f93fc0a4d0440ca527717d99ad52c9645' }}
+      BASELINE: ${{ inputs.baseline || '3c54b2ef6c85ad789e5601d71969b3ea51388edc' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -53,19 +53,28 @@ jobs:
         run: |
           set -euo pipefail
           echo "$(nproc) CPUs, $(lscpu | awk -F: '/Model name/ {print $2; exit}')" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "Baseline $BASELINE, candidate $GITHUB_SHA"
+          echo "Baseline $BASELINE, candidate $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Shared host, $(nproc) server workers and two wrk threads. Each row is one 5s trial. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo
+            echo '| Revision | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
+            echo '|---|---:|---|---|---:|---:|---:|---:|---:|---:|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tick_rate=$(getconf CLK_TCK)
           url=http://127.0.0.1:18200
-          run() {
+          run_trial() {
             local version=$1 spin=$2 mode=$3
             local -a opts=()
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
             env "${opts[@]}" THREADS="$(nproc)" SPIN_ITERS="$spin" PORT=18200 \
               "$RUNNER_TEMP/$version-build/bench_chttp" &
             local pid=$!
-            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            trap "kill $pid 2>/dev/null || true" EXIT
             curl --retry 10 --retry-connrefused --retry-delay 1 -fsS -D "$RUNNER_TEMP/headers" \
               "$url/plaintext" -o "$RUNNER_TEMP/body"
             test "$(cat "$RUNNER_TEMP/body")" = 'Hello, World!'
+            kill -0 "$pid"
+            test "$(curl -fsS "$url/json")" = '{"message":"Hello, World!"}'
             if [[ "$mode" == headers ]]; then
               grep -qi '^Server: Chttp' "$RUNNER_TEMP/headers"
               grep -qi '^Date: ' "$RUNNER_TEMP/headers"
@@ -79,8 +88,24 @@ jobs:
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
               echo "RESULT $version $spin $mode $kind"
+              local start_ticks end_ticks peak_kib
+              start_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
               wrk -t2 -c"$conns" -d5s --latency "${args[@]}" "$url/$path" | tee "$RUNNER_TEMP/wrk"
+              end_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
+              peak_kib=$(awk '/^VmHWM:/ {print $2}' "/proc/$pid/status")
               if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$RUNNER_TEMP/wrk"; then exit 1; fi
+              awk -v version="$version" -v spin="$spin" -v mode="$mode" -v kind="$kind" \
+                  -v conns="$conns" -v ticks="$((end_ticks - start_ticks))" -v hz="$tick_rate" -v peak="$peak_kib" '
+                $1 == "Latency" && $2 != "Distribution" { mean=$2 }
+                $1 == "99%" { p99=$2 }
+                $2 == "requests" && $3 == "in" { count=$1 }
+                $1 == "Requests/sec:" { rps=$2 }
+                END {
+                  if (count <= 0 || rps <= 0 || !mean || !p99) exit 1
+                  if (kind == "pipeline") mean=p99="n/a"
+                  printf "| %s | %s | %s | %s | %s | %.0f | %s | %s | %.0f | %s |\n", \
+                    version, spin, mode, kind, conns, rps, mean, p99, 1e9*ticks/hz/count, peak
+                }' "$RUNNER_TEMP/wrk" | tee -a "$GITHUB_STEP_SUMMARY"
             done
             kill "$pid"
             wait "$pid"
@@ -89,7 +114,7 @@ jobs:
           for mode in minimal headers; do
             for spin in 32 0; do
               for version in base candidate candidate base; do
-                run "$version" "$spin" "$mode"
+                run_trial "$version" "$spin" "$mode"
               done
             done
           done

@@ -45,6 +45,8 @@ public:
     // Returns a non-zero handle, or 0 on failure.
     [[nodiscard]] std::uint64_t add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, void* user_data) noexcept;
     bool modify_handle(std::uint64_t handle, std::uint32_t events) noexcept;
+    // Ask epoll to recheck readiness when a callback yields before EAGAIN.
+    [[nodiscard]] bool rearm_handle(std::uint64_t handle) noexcept;
     bool remove_handle(std::uint64_t handle) noexcept;
 
     // Poll once with timeout_ms; returns number of events dispatched.
@@ -67,7 +69,10 @@ public:
 
     [[nodiscard]] TimerWheel& timers() noexcept { return timers_; }
     [[nodiscard]] std::size_t active_fds() const noexcept { return active_count_; }
-    void set_spin_iters(int n) noexcept { spin_iters_ = n < 0 ? 0 : n; }
+    void set_spin_iters(int n) noexcept {
+        spin_iters_ = n < 0 ? 0 : n;
+        spin_budget_ = 0;
+    }
 
 private:
     struct FdEntry {
@@ -78,6 +83,8 @@ private:
         std::uint32_t  gen       = 1;
         bool           in_use    = false;
     };
+
+    bool update_interest(std::uint64_t handle, FdEntry& entry, std::uint32_t events) noexcept;
 
     [[nodiscard]] static std::uint64_t make_handle(std::uint32_t slot, std::uint32_t gen) noexcept {
         return (static_cast<std::uint64_t>(gen) << 32) | static_cast<std::uint64_t>(slot);
@@ -97,7 +104,7 @@ private:
     std::vector<std::uint32_t> free_slots_;
     std::size_t           active_count_ = 0;
     int                   spin_iters_ = 32;
-    bool                  had_events_ = false;
+    int                   spin_budget_ = 0;
 
     int epoll_fd_ = -1;
     int wake_fd_ = -1;

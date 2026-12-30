@@ -1076,6 +1076,13 @@ static void test_server_and_client_loopback() {
         res.text("unsafe");
         res.extra_headers.push_back({"X-Key", "v\r\nX-Injected: 1"});
     });
+    server.router().get("/field", [](const HttpRequest& req, Response& res) {
+        res.text("ok");
+        // Both legal names have the same length as the malformed one.
+        if (req.query == "first") res.extra_headers.push_back({"X-A", "1"});
+        else if (req.query == "next") res.extra_headers.push_back({"X-B", "1"});
+        else res.extra_headers.push_back({"X B", "1"});
+    });
 
     CHECK(server.bind());
     const std::uint16_t port = server.bound_port();
@@ -1110,6 +1117,12 @@ static void test_server_and_client_loopback() {
             CHECK(reply.raw_headers.find(std::string("X-Key: ") + value + "\r\n") != std::string::npos);
         }
     }
+    for (const auto path : {"/field?first", "/field?first", "/field?next"}) {
+        const auto reply = client.get(base + path);
+        const auto field = std::string_view(path) == "/field?next" ? "X-B: 1\r\n" : "X-A: 1\r\n";
+        CHECK(reply.ok && reply.body == "ok" && reply.raw_headers.find(field) != std::string::npos);
+    }
+    CHECK(client.get(base + "/field?bad").status_code == 500);
     const auto invalid = client.get(base + "/bad-header");
     CHECK(invalid.status_code == 500 && invalid.raw_headers.find("X-Injected") == std::string::npos);
     CHECK(invalid.raw_headers.find("Connection: close") != std::string::npos);
@@ -1529,6 +1542,30 @@ static void test_read_backpressure() {
     if (half_end != std::string::npos) CHECK(wire.size() == half_end + 4 + 100000);
     server.stop();
     CHECK(handled == 21);
+}
+
+static void test_event_loop_rearm() {
+    int fds[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+        CHECK(false);
+        return;
+    }
+    TcpSocket reader(fds[0]), writer(fds[1]);
+    EventLoop loop(2);
+    std::string received;
+    const auto handle = loop.add(reader.native_handle(), kEvRead,
+        +[](chttp_socket_t fd, std::uint32_t, void* p) noexcept {
+            char byte;
+            if (::recv(fd, &byte, 1, 0) == 1) static_cast<std::string*>(p)->push_back(byte);
+        }, &received);
+    CHECK(handle != 0);
+    CHECK(::send(writer.native_handle(), "ab", 2, 0) == 2);
+    CHECK(loop.poll_once(100) == 1 && received == "a");
+    // No new write is needed for an edge-triggered reader to make progress.
+    CHECK(loop.rearm_handle(handle));
+    CHECK(loop.poll_once(100) == 1 && received == "ab");
+    CHECK(loop.remove_handle(handle));
+    CHECK(!loop.rearm_handle(handle));
 }
 
 static void test_event_loop_failed_modify_state() {
@@ -2007,6 +2044,7 @@ int main() {
     test_arena_and_pool();
     test_ring_and_spsc();
     test_event_loop_failed_modify_state();
+    test_event_loop_rearm();
     test_udp_empty_datagrams();
     test_http_header_size_one_read();
     test_http1_parser_and_builder();

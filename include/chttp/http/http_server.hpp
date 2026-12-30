@@ -47,7 +47,7 @@ struct ServerConfig {
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)
-    int           epoll_spin_iters = 32;             // Spin-before-block budget on Linux epoll (0 = block immediately); 32 measured #1 plaintext in arena
+    int           epoll_spin_iters = 32;             // Maximum adaptive epoll probes (0 = block immediately)
     bool          use_io_uring     = false;          // Linux/liburing: batched-recv io_uring backend (opt-in; epoll default)
     bool          uring_sqpoll     = false;          // Linux/liburing: opt-in IORING_SETUP_SQPOLL (falls back if denied)
     int           busy_poll_us     = 0;              // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only, needs CAP_NET_ADMIN)
@@ -131,38 +131,37 @@ private:
         std::size_t retry_len = 0;
     };
 
-    // Ultra-compact Connection struct (packed fields, allocated buffers only on demand!)
     struct Connection {
-        TimerWheel::TimerNode* idle_timer     = nullptr;
+        // Keep fields accessed by a complete HTTP/1 keep-alive read adjacent.
         Worker*                worker         = nullptr;
         std::string*           pending_tx     = nullptr; // Allocated ONLY on backpressure!
         std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
-        std::string*           ws_frag        = nullptr; // Allocated ONLY on fragmented WS messages!
-        TimerWheel::TimerNode* ws_ping_timer  = nullptr;
         ServerTls*             tls            = nullptr; // Allocated ONLY when TLS is enabled!
-        h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
+        Http1Parser::IncrementalState* inc     = nullptr; // pooled for split requests
         std::uint64_t          last_active_ms = 0;
-        Http1Parser::ChunkCursor chunks;
         std::size_t            total_len_cached = 0; // fixed-size request awaiting body
         TcpSocket              sock;
-        std::size_t            tx_offset      = 0;
-#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
-        std::int32_t           uring_slice    = -1; // slice index into the worker slab while a recv SQE is in flight
-        std::uint32_t          uring_ops      = 0;  // outstanding SQEs (recv + poll) referencing this conn
-#endif
-        ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
         ConnState              state          = ConnState::Http;
-        bool                   ws_awaiting_pong = false;
-        bool                   read_paused    = false; // backpressure: pending_tx too large, stop reading/processing
-        bool                   expect_continue_sent = false; // 100-continue already answered for current request
-        // Incremental HTTP parser state (heap, pooled per worker; allocated
-        // only while a request is split across recv chunks).
-        Http1Parser::IncrementalState* inc = nullptr;
+        bool                   read_paused    = false;
+        bool                   expect_continue_sent = false;
+        bool                   in_conn_list   = false;
+
+        TimerWheel::TimerNode* idle_timer     = nullptr;
+        Http1Parser::ChunkCursor chunks;
+        std::size_t            tx_offset      = 0;
         std::uint64_t          loop_handle    = 0; // EventLoop registration handle (generation-checked)
         std::uint64_t          request_start_ms = 0; // first partial byte of current request (deadlines)
         Connection*            list_prev      = nullptr; // intrusive active-conn list (graceful drain)
         Connection*            list_next      = nullptr;
-        bool                   in_conn_list   = false;
+        h2::Session*           h2             = nullptr;
+        std::string*           ws_frag        = nullptr;
+        TimerWheel::TimerNode* ws_ping_timer  = nullptr;
+#if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
+        std::int32_t           uring_slice    = -1; // receive slab index
+        std::uint32_t          uring_ops      = 0;  // outstanding operations referencing this connection
+#endif
+        ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
+        bool                   ws_awaiting_pong = false;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
         bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn
@@ -379,6 +378,16 @@ private:
             std::size_t      full_body_len = static_cast<std::size_t>(-1);
             std::int64_t     date_sec      = -1;
             std::uint8_t     writer_digits = 2;  // cached digit count for zero-memmove json_write (2 covers 10..99 B)
+            std::uint8_t     extra_name_len = 0;
+
+            // Only keep-alive suffixes with one previously validated field
+            // qualify. Check the boundary as well as the exact bytes.
+            [[nodiscard]] bool matches_extra(const Header& field) const noexcept {
+                return extra_name_len == field.name.size() &&
+                       suffix_len == 8 + field.name.size() + field.value.size() &&
+                       std::string_view(suffix + 2, field.name.size()) == field.name &&
+                       std::string_view(suffix + 4 + field.name.size(), field.value.size()) == field.value;
+            }
         };
         HeaderTemplate templates[2][2]; // content type, keep-alive
 
