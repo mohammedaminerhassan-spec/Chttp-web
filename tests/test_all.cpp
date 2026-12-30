@@ -305,6 +305,24 @@ static void test_http1_parser_and_builder() {
 }
 
 static void test_http1_validation_boundaries() {
+    for (auto version : {"HTTP/1.0", "HTTP/1.1"}) {
+        const std::string fields = "Connection: Upgrade, CLOSE\r\nConnection: keep-alive\r\n";
+        const std::string wire = std::string("GET / ") + version + "\r\nHost: x\r\n" + fields + "\r\n";
+        HttpRequest request;
+        std::size_t consumed = 0;
+        CHECK(Http1Parser::parse_request(wire, request, consumed) == ParseResult::Complete);
+        CHECK(!request.keep_alive);
+        Http1Parser::IncrementalState state;
+        const auto split = wire.find("Connection: keep-alive");
+        CHECK(Http1Parser::parse_request_incremental(std::string_view(wire).substr(0, split),
+            request, consumed, state) == ParseResult::Incomplete);
+        CHECK(Http1Parser::parse_request_incremental(wire, request, consumed, state) == ParseResult::Complete);
+        CHECK(!request.keep_alive);
+        HttpResponseView response;
+        const auto reply = std::string(version) + " 200 OK\r\nContent-Length: 0\r\n" + fields + "\r\n";
+        CHECK(Http1Parser::parse_response(reply, response, consumed) == ParseResult::Complete);
+        CHECK(!response.keep_alive);
+    }
     const std::string huge = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: " +
         std::to_string((std::numeric_limits<std::size_t>::max)()) + "\r\n\r\n";
     Http1Parser::IncrementalState st;
@@ -1050,6 +1068,10 @@ static void test_server_and_client_loopback() {
     server.router().post("/echo", [](const HttpRequest& req, Response& res) {
         res.json(req.body);
     });
+    server.router().get("/vary", [](const HttpRequest& req, Response& res) {
+        res.text(req.query);
+        if (req.query != "c") res.extra_headers.push_back({"X-Key", req.query});
+    });
 
     CHECK(server.bind());
     const std::uint16_t port = server.bound_port();
@@ -1071,6 +1093,19 @@ static void test_server_and_client_loopback() {
 
     auto st = server.stats();
     CHECK(st.total_requests == 3);
+    // Same body length, different header values and a transition to no header.
+    for (auto value : {"a", "a", "b", "c", "c", "a"}) {
+        auto reply = client.get(base + "/vary?" + value);
+        CHECK(reply.ok && reply.body == value);
+        CHECK(reply.raw_headers.find("Date: ") != std::string::npos);
+        const auto header = reply.raw_headers.find("X-Key: ");
+        if (std::string_view(value) == "c") {
+            CHECK(header == std::string::npos);
+        } else {
+            CHECK(header != std::string::npos);
+            CHECK(reply.raw_headers.find(std::string("X-Key: ") + value + "\r\n") != std::string::npos);
+        }
+    }
     std::printf("  Idle Connection struct : %zu bytes (was ~40 KB!)\n", st.conn_struct_size);
     server.stop();
 }

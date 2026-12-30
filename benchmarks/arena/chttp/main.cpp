@@ -32,7 +32,8 @@ int main() {
     cfg.recv_buf_size = 65536; // 64 KB shared per worker (+5.4% pipelining, 0 extra RSS)
     cfg.send_buf_size = 65536; // 64 KB shared cork buffer per worker
     cfg.pin_threads = false;   // Allow Linux scheduler to avoid wrk cores on shared 4-core host
-    cfg.send_date_header = false; // Minimal wire like Cinatra's defaults (library default stays true)
+    // Opt in to the Server and Date headers required by TechEmpower.
+    cfg.send_date_header = std::getenv("HTTP_HEADERS") != nullptr;
 
     if (const char* p = std::getenv("PORT")) {
         cfg.port = static_cast<std::uint16_t>(std::atoi(p));
@@ -65,6 +66,12 @@ int main() {
 
     HttpServer server(cfg);
 
+    if (cfg.send_date_header) {
+        server.router().use([](const HttpRequest&, Response& res) {
+            res.extra_headers.push_back({"Server", "Chttp"});
+            return true;
+        });
+    }
     server.router().get("/plaintext", [](const HttpRequest&, Response& res) {
         res.text("Hello, World!");
     });

@@ -196,6 +196,21 @@ CHTTP_FORCE_INLINE bool header_has_token_icase(std::string_view val, std::string
     return false;
 }
 
+// Connection options from separate field lines form one list. Once "close"
+// appears, a subsequent keep-alive token cannot reopen this connection.
+CHTTP_FORCE_INLINE void apply_connection(std::string_view value, bool& keep_alive,
+                                          bool& connection_close) noexcept {
+    if (connection_close) return;
+    if (simd::eq_icase_lower_lit(value, "keep-alive")) {
+        keep_alive = true;
+    } else if (header_has_token_icase(value, "close")) {
+        connection_close = true;
+        keep_alive = false;
+    } else if (!keep_alive && header_has_token_icase(value, "keep-alive")) {
+        keep_alive = true;
+    }
+}
+
 CHTTP_FORCE_INLINE bool is_chunked_encoding(std::string_view val) noexcept {
     // Reject ambiguous/stacked encodings (RFC 9112 smuggling guard):
     // accept only a single "chunked" transfer coding.
@@ -343,6 +358,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
     bool has_content_length = false;
     bool has_transfer_encoding = false;
     bool has_host = false;
+    bool connection_close = false;
     for (;;) {
         if (CHTTP_UNLIKELY(p >= end)) return ParseResult::Incomplete;
 
@@ -413,9 +429,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                 break;
             case 10:
                 if (simd::eq_icase_lower_lit(name, "connection")) {
-                    if (simd::eq_icase_lower_lit(value, "keep-alive")) out.keep_alive = true;
-                    else if (header_has_token_icase(value, "close")) out.keep_alive = false;
-                    else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
+                    apply_connection(value, out.keep_alive, connection_close);
                 }
                 break;
             case 14:
@@ -608,8 +622,7 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
                     break;
                 case 10:
                     if (simd::eq_icase_lower_lit(name, "connection")) {
-                        if (header_has_token_icase(value, "close")) st.keep_alive = false;
-                        else if (header_has_token_icase(value, "keep-alive")) st.keep_alive = true;
+                        apply_connection(value, st.keep_alive, st.connection_close);
                     }
                     break;
                 case 14:
@@ -721,6 +734,7 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
     std::size_t header_block_len = 0;
     bool has_content_length = false;
     bool has_transfer_encoding = false;
+    bool connection_close = false;
     for (;;) {
         if (CHTTP_UNLIKELY(p >= end)) return ParseResult::Incomplete;
         if (p[0] == '\r') {
@@ -755,9 +769,7 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
         switch (name.size()) {
             case 10:
                 if (simd::eq_icase_lower_lit(name, "connection")) {
-                    if (simd::eq_icase_lower_lit(value, "keep-alive")) out.keep_alive = true;
-                    else if (header_has_token_icase(value, "close")) out.keep_alive = false;
-                    else if (header_has_token_icase(value, "keep-alive")) out.keep_alive = true;
+                    apply_connection(value, out.keep_alive, connection_close);
                 }
                 break;
             case 14:

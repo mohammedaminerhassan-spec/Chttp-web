@@ -476,6 +476,10 @@ void HttpServer::refresh_time(Worker* w) noexcept {
 }
 
 void HttpServer::serve_worker(Worker* w) noexcept {
+    // A restart can replace the router's entries and invalidate stored views.
+    w->get_size = 0;
+    w->last_route = {};
+    for (auto& slot : w->route_cache) slot = {};
     w->now_ms = steady_now_ms();
     w->last_date_ms = w->now_ms;
     if (cfg_.send_date_header) {
@@ -1477,8 +1481,10 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             previous_get = {};
             if (!parsed_inc && req.method == HttpMethod::GET && req.keep_alive &&
                 !req.is_websocket && !req.chunked && req.body.empty()) {
+                // Keep cookies, credentials and query data out of the worker key.
                 if (offset == 0 && data == w->recv_buf.data() && consumed <= sizeof(w->get_key) &&
-                    req.minor_version == 1 && entry && req.params.empty()) {
+                    req.minor_version == 1 && entry && req.params.empty() &&
+                    req.headers.size() == 1 && req.query.empty()) {
                     // All views point into recv_buf at the same offsets on a hit.
                     std::memcpy(w->get_key, data, consumed);
                     w->get_size = consumed;
@@ -1508,9 +1514,13 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         }
         bool built_fast = false;
 
-        // Template fast path: 200 + known content-type + no extra headers.
+        // A short extra header fits in the existing suffix on keep-alive.
+        // Compare its bytes on every use, including middleware-generated values.
+        const bool single_extra = req.keep_alive && resp.extra_headers.size() == 1 &&
+            resp.extra_headers[0].name.size() <= 24 &&
+            resp.extra_headers[0].value.size() <= 24 - resp.extra_headers[0].name.size();
         // Header prefix/suffix are strictly synced to DateCache::current_sec().
-        if (CHTTP_LIKELY(resp.status_code == 200 && resp.extra_headers.empty() &&
+        if (CHTTP_LIKELY(resp.status_code == 200 && (resp.extra_headers.empty() || single_extra) &&
                          !head_request && !resp.content_length_override.has_value())) {
             int kind = (resp.content_type.data() == resp.ct_ptr_) ? static_cast<int>(resp.ct_kind_) : -1;
             if (CHTTP_UNLIKELY(kind < 0)) {
@@ -1536,6 +1546,25 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         std::memcpy(tmpl.suffix, "\r\nConnection: close\r\n\r\n", 23);
                     }
                     tmpl.date_sec      = date_sec;
+                    tmpl.full_body_len = static_cast<std::size_t>(-1);
+                }
+                if (single_extra) {
+                    const Header& h = resp.extra_headers[0];
+                    const std::size_t size = 8 + h.name.size() + h.value.size();
+                    if (tmpl.suffix_len != size ||
+                        std::string_view(tmpl.suffix + 2, h.name.size()) != h.name ||
+                        std::string_view(tmpl.suffix + 4 + h.name.size(), h.value.size()) != h.value ||
+                        std::string_view(tmpl.suffix + 2 + h.name.size(), 2) != ": ") {
+                        Http1Builder suffix(tmpl.suffix, sizeof(tmpl.suffix));
+                        suffix.write_raw("\r\n", 2);
+                        suffix.write_header(h.name, h.value);
+                        suffix.write_raw("\r\n", 2);
+                        tmpl.suffix_len = suffix.size();
+                        tmpl.full_body_len = static_cast<std::size_t>(-1);
+                    }
+                } else if (req.keep_alive && tmpl.suffix_len != 4) {
+                    std::memcpy(tmpl.suffix, "\r\n\r\n", 4);
+                    tmpl.suffix_len = 4;
                     tmpl.full_body_len = static_cast<std::size_t>(-1);
                 }
                 if (resp.body_writer != nullptr) {
@@ -1603,6 +1632,19 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                     }
                 } else {
                     const std::size_t blen = body.size();
+                    if (CHTTP_LIKELY(blen == tmpl.full_body_len && blen <= 64 &&
+                                     tmpl.full_len + blen <= sizeof(tmpl.full_hdr) &&
+                                     cork_pos == 0 && consumed == view.size() &&
+                                     req.keep_alive && !conn->partial_rx && !conn->inc &&
+                                     !conn->expect_continue_sent && !conn->tls &&
+                                     resp.body_owned.capacity() <= Worker::kScratchLimit)) {
+                        // Send straight from the cached header's tail. The handler
+                        // ran above, so even same-size dynamic bodies are refreshed.
+                        copy_small(tmpl.full_hdr + tmpl.full_len, body.data(), blen);
+                        write_raw_or_queue(conn, tmpl.full_hdr, tmpl.full_len + blen);
+                        ++batch_reqs.n;
+                        return;
+                    }
                     if (CHTTP_LIKELY(blen == tmpl.full_body_len &&
                                      cork_pos + tmpl.full_len + blen <= cork_cap &&
                                      cork_pos + 128 <= cork_cap)) {

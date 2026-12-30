@@ -82,6 +82,7 @@ public:
         bool         has_host = false;
         bool         has_cl = false;
         bool         has_te = false;
+        bool         connection_close = false;
         bool         headers_done = false;
         bool         expect_100 = false;
         struct OffList {
@@ -108,7 +109,7 @@ public:
             content_length = 0;
             target_off = target_len = path_off = path_len = query_off = query_len = 0;
             header_end = 0;
-            has_host = has_cl = has_te = headers_done = expect_100 = false;
+            has_host = has_cl = has_te = connection_close = headers_done = expect_100 = false;
             headers.clear();
         }
     };

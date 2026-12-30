@@ -1,0 +1,93 @@
+name: HTTP performance comparison
+on:
+  push:
+    branches: [perf/http-comparison]
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline commit SHA
+        required: true
+        default: '257fe46f93fc0a4d0440ca527717d99ad52c9645'
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CC: clang
+      CXX: clang++
+      BASELINE: ${{ inputs.baseline || '257fe46f93fc0a4d0440ca527717d99ad52c9645' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld ninja-build libssl-dev liburing-dev wrk
+      - name: Run HTTP and reactor tests with sanitizers
+        run: |
+          flags="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHTTP_BUILD_BENCHMARKS=OFF \
+            -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" -DCMAKE_EXE_LINKER_FLAGS="$flags"
+          cmake --build build --parallel
+          ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build --output-on-failure
+      - name: Build both revisions with the same benchmark driver
+        run: |
+          set -euo pipefail
+          [[ "$BASELINE" =~ ^[0-9a-f]{40}$ ]]
+          mkdir "$RUNNER_TEMP/base"
+          git archive "$BASELINE" | tar -x -C "$RUNNER_TEMP/base"
+          cp benchmarks/arena/chttp/main.cpp "$RUNNER_TEMP/base/benchmarks/arena/chttp/"
+          for version in base candidate; do
+            src="$GITHUB_WORKSPACE"
+            if [[ "$version" == base ]]; then src="$RUNNER_TEMP/base"; fi
+            cmake -S "$src/benchmarks/arena/chttp" -B "$RUNNER_TEMP/$version-build" \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+            cmake --build "$RUNNER_TEMP/$version-build" --parallel
+          done
+      - name: Compare HTTP throughput and latency on one runner
+        run: |
+          set -euo pipefail
+          echo "$(nproc) CPUs, $(lscpu | awk -F: '/Model name/ {print $2; exit}')" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Baseline $BASELINE, candidate $GITHUB_SHA"
+          url=http://127.0.0.1:18200
+          run() {
+            local version=$1 spin=$2 mode=$3
+            local -a opts=()
+            if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
+            env "${opts[@]}" THREADS="$(nproc)" SPIN_ITERS="$spin" PORT=18200 \
+              "$RUNNER_TEMP/$version-build/bench_chttp" &
+            local pid=$!
+            trap 'kill "$pid" 2>/dev/null || true' EXIT
+            curl --retry 10 --retry-connrefused --retry-delay 1 -fsS -D "$RUNNER_TEMP/headers" \
+              "$url/plaintext" -o "$RUNNER_TEMP/body"
+            test "$(cat "$RUNNER_TEMP/body")" = 'Hello, World!'
+            if [[ "$mode" == headers ]]; then
+              grep -qi '^Server: Chttp' "$RUNNER_TEMP/headers"
+              grep -qi '^Date: ' "$RUNNER_TEMP/headers"
+            fi
+            wrk -t2 -c256 -d2s "$url/plaintext" >/dev/null
+            for kind in plain pipeline json; do
+              local -a args=()
+              local path=plaintext
+              if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
+              if [[ "$kind" == json ]]; then path=json; fi
+              echo "RESULT $version $spin $mode $kind"
+              wrk -t2 -c256 -d5s --latency "${args[@]}" "$url/$path" | tee "$RUNNER_TEMP/wrk"
+              if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$RUNNER_TEMP/wrk"; then exit 1; fi
+            done
+            kill "$pid"
+            wait "$pid"
+            trap - EXIT
+          }
+          for mode in minimal headers; do
+            for spin in 32 0; do
+              for version in base candidate candidate base; do
+                run "$version" "$spin" "$mode"
+              done
+            done
+          done
