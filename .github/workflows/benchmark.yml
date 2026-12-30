@@ -68,31 +68,58 @@ jobs:
         with:
           version: '0.14.0'
 
-      - name: Build Chttp-web (static musl for minimal RSS, fallback to clang++ PGO)
+      - name: Build Chttp-web (static musl + PGO for #1 RPS & minimal RSS)
         run: |
           set -e
+          # Step 1: Collect Clang PGO profile (works reliably with libclang_rt.profile).
+          PROFDATA=""
+          rm -rf benchmarks/arena/chttp/build_pgo /tmp/chttp_train.profraw
+          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build_pgo \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
+          cmake --build benchmarks/arena/chttp/build_pgo --parallel
+          LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS="$(nproc)" \
+            ./benchmarks/arena/chttp/build_pgo/bench_chttp >/dev/null 2>&1 &
+          pid=$!
+          for _ in $(seq 1 50); do
+            if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18123/plaintext" -- /plaintext >/dev/null 2>&1 || true
+          wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1 || true)
+          if [ -s /tmp/chttp_train.profraw ] && [ -n "$PROFTOOL" ]; then
+            "$PROFTOOL" merge -o benchmarks/arena/chttp/build_pgo/default.profdata /tmp/chttp_train.profraw
+            PROFDATA="$PWD/benchmarks/arena/chttp/build_pgo/default.profdata"
+          fi
+
+          # Step 2: Build static musl binary reusing Clang PGO profile (fallback: plain musl, then glibc PGO).
           MUSL_OK=0
           if command -v zig >/dev/null 2>&1; then
-            echo "==> Building static musl binary directly with zig c++ (x86_64-linux-musl)"
             mkdir -p benchmarks/arena/chttp/build /tmp/chttp_musl
-            rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
             COMMON_FLAGS="-O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -Ithird_party/simdjson -Ithird_party/yyjson -DCHTTP_HAS_AVX512_DISPATCH=1"
             CXX_FLAGS="-std=c++20 -fno-exceptions -fno-rtti ${COMMON_FLAGS}"
-            for LTO_FLAG in "-flto" ""; do
-              echo "==> Building static musl binary directly with zig c++ (LTO='${LTO_FLAG}')"
+            PGO_USE_FLAGS=""
+            if [ -n "$PROFDATA" ]; then
+              PGO_USE_FLAGS="-fprofile-instr-use=${PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
+            for TRY_FLAGS in "${PGO_USE_FLAGS}" ""; do
+              if [ -z "$TRY_FLAGS" ] && [ -z "$PGO_USE_FLAGS" ] && [ "$MUSL_OK" = "1" ]; then break; fi
+              echo "==> Building static musl binary via zig c++ (PGO='${TRY_FLAGS:+on}')"
               rm -rf /tmp/chttp_musl/* benchmarks/arena/chttp/build/bench_chttp
               if (
                 set -e
-                zig cc -target x86_64-linux-musl ${LTO_FLAG} -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
-                zig c++ -target x86_64-linux-musl ${LTO_FLAG} -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
+                zig cc -target x86_64-linux-musl ${TRY_FLAGS} -O3 -mcpu=x86_64_v3 -DNDEBUG -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Ithird_party/yyjson -c third_party/yyjson/yyjson.c -o /tmp/chttp_musl/yyjson.o
+                zig c++ -target x86_64-linux-musl ${TRY_FLAGS} -std=c++20 -O3 -mcpu=x86_64_v4 -DNDEBUG -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -ffunction-sections -fdata-sections -Iinclude -c src/core/simd512.cpp -o /tmp/chttp_musl/simd512.o
                 for f in src/core/socket.cpp src/core/event_loop.cpp src/tls/tls_context.cpp src/http/http1_parser.cpp src/http/http2_codec.cpp src/http/http2_session.cpp src/http/router.cpp src/http/http_server.cpp src/ws/websocket.cpp benchmarks/arena/chttp/main.cpp; do
                   obj="/tmp/chttp_musl/$(echo "$f" | tr '/' '_').o"
-                  zig c++ -target x86_64-linux-musl ${LTO_FLAG} ${CXX_FLAGS} -c "$f" -o "$obj"
+                  zig c++ -target x86_64-linux-musl ${TRY_FLAGS} ${CXX_FLAGS} -c "$f" -o "$obj"
                 done
-                zig c++ -target x86_64-linux-musl ${LTO_FLAG} -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build/bench_chttp
+                zig c++ -target x86_64-linux-musl ${TRY_FLAGS} -static -Wl,--gc-sections -Wl,-s /tmp/chttp_musl/*.o -pthread -o benchmarks/arena/chttp/build/bench_chttp
               ) 2>&1 | tee /tmp/musl_build.log; then
                 if [ -x benchmarks/arena/chttp/build/bench_chttp ]; then
-                  file benchmarks/arena/chttp/build/bench_chttp || true
                   ls -lh benchmarks/arena/chttp/build/bench_chttp || true
                   PORT=18124 THREADS=4 ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
                   spid=$!
@@ -106,7 +133,7 @@ jobs:
                     sleep 0.1
                   done
                   if [ "$MUSL_OK" = "1" ]; then
-                    echo "==> musl smoke test PASSED (LTO='${LTO_FLAG}', Idle VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
+                    echo "==> musl smoke test PASSED (PGO='${TRY_FLAGS:+on}', Idle VmRSS=$(awk '/^VmRSS:/ {print $2, $3}' /proc/$spid/status))"
                   fi
                   kill "$spid" 2>/dev/null || true
                   wait "$spid" 2>/dev/null || true
@@ -114,8 +141,9 @@ jobs:
                 fi
               else
                 ERR_LINE="$(grep -E 'error:|undefined symbol' /tmp/musl_build.log | head -n 1 || true)"
-                echo "::warning::Direct zig musl build failed (LTO='${LTO_FLAG}'): ${ERR_LINE:-see log}"
+                echo "::warning::Direct zig musl build failed (PGO='${TRY_FLAGS:+on}'): ${ERR_LINE:-see log}"
               fi
+              if [ -z "$PGO_USE_FLAGS" ]; then break; fi
             done
           fi
           if [ "$MUSL_OK" = "1" ]; then
@@ -123,28 +151,11 @@ jobs:
           else
             echo "musl build unavailable — falling back to clang++ PGO + static glibc"
             rm -rf benchmarks/arena/chttp/build
-            CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build \
-              -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_PGO=generate
-            cmake --build benchmarks/arena/chttp/build --parallel
-            LLVM_PROFILE_FILE=/tmp/chttp_train.profraw PORT=18123 THREADS=4 \
-              ./benchmarks/arena/chttp/build/bench_chttp >/dev/null 2>&1 &
-            pid=$!
-            for _ in $(seq 1 50); do
-              if curl -sf "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1; then break; fi
-              sleep 0.1
-            done
-            wrk -t2 -c256 -d3s "http://127.0.0.1:18123/plaintext" >/dev/null 2>&1 || true
-            wrk -t2 -c256 -d3s -s benchmarks/arena/pipeline.lua "http://127.0.0.1:18123/plaintext" -- /plaintext >/dev/null 2>&1 || true
-            wrk -t2 -c256 -d3s "http://127.0.0.1:18123/json" >/dev/null 2>&1 || true
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
             PGO=
             PROFDATA_ARGS=""
-            PROFTOOL=$(command -v llvm-profdata || ls /usr/bin/llvm-profdata-* 2>/dev/null | sort -V | tail -1)
-            if [ -s /tmp/chttp_train.profraw ] && [ -n "$PROFTOOL" ]; then
-              "$PROFTOOL" merge -o benchmarks/arena/chttp/build/default.profdata /tmp/chttp_train.profraw
+            if [ -n "$PROFDATA" ]; then
               PGO=use
-              PROFDATA_ARGS="-DCHTTP_PROFDATA=$PWD/benchmarks/arena/chttp/build/default.profdata"
+              PROFDATA_ARGS="-DCHTTP_PROFDATA=${PROFDATA}"
             else
               echo "No clang profile produced — building without PGO"
             fi
@@ -199,6 +210,16 @@ jobs:
         continue-on-error: true
         run: |
           (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
+
+      - name: Build evio (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/evio && go mod tidy && go build -o bench_evio .)
+
+      - name: Build raw-epoll (C)
+        continue-on-error: true
+        run: |
+          clang -O3 -DNDEBUG -pthread benchmarks/arena/raw_c/main.c -o benchmarks/arena/raw_c/bench_raw_c
 
       - name: Build http.zig (Zig)
         continue-on-error: true

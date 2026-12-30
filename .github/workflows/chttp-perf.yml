@@ -2,7 +2,7 @@ name: Chttp-web Solo Perf
 
 on:
   push:
-    branches: [ max-perf, 'codex/**' ]
+    branches: [ main, max-perf, 'codex/**' ]
   workflow_dispatch:
     inputs:
       duration:

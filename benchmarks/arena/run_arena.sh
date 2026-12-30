@@ -19,6 +19,8 @@ FRAMEWORKS=(
   "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
   "monoio (Rust io_uring)|${SCRIPT_DIR}/monoio/target/release/bench_monoio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
+  "evio (Go)|${SCRIPT_DIR}/evio/bench_evio|"
+  "raw-epoll (C)|${SCRIPT_DIR}/raw_c/bench_raw_c|"
   "http.zig (Zig)|${SCRIPT_DIR}/httpzig/zig-out/bin/bench_httpzig|"
 )
 
