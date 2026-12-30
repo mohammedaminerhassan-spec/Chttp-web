@@ -285,11 +285,22 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
             struct pollfd pfd{};
             pfd.fd = sock.native_handle();
             pfd.events = POLLOUT;
-            const int timeout = timeout_ms == 0 ? -1 :
-                (timeout_ms > static_cast<std::uint32_t>(INT_MAX) ? INT_MAX : static_cast<int>(timeout_ms));
+            const auto deadline = steady_now_ms() + timeout_ms;
             int pr;
-            do { pr = ::poll(&pfd, 1, timeout); } while (pr < 0 && errno == EINTR);
-            if (pr <= 0) return {};
+            for (;;) {
+                int timeout = -1;
+                if (timeout_ms != 0) {
+                    const auto now = steady_now_ms();
+                    if (now >= deadline) return {};
+                    const auto remaining = deadline - now;
+                    timeout = remaining > static_cast<std::uint64_t>(INT_MAX)
+                    ? INT_MAX : static_cast<int>(remaining);
+                }
+                pr = ::poll(&pfd, 1, timeout);
+                if (pr > 0) break;
+                if (pr < 0 && errno != EINTR) return {};
+                if (pr == 0 && timeout_ms == 0) return {};
+            }
             int so_err = 0;
             socklen_t sl = sizeof(so_err);
             if (::getsockopt(sock.native_handle(), SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0) return {};

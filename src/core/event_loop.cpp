@@ -20,6 +20,16 @@
 
 namespace chttp {
 
+namespace {
+std::uint32_t epoll_mask(std::uint32_t events) noexcept {
+    std::uint32_t mask = EPOLLERR | EPOLLHUP | EPOLLET;
+    if (events & kEvRead) mask |= EPOLLIN;
+    if (events & kEvWrite) mask |= EPOLLOUT;
+    if (events & kEvReadClosed) mask |= EPOLLRDHUP;
+    return mask;
+}
+} // namespace
+
 EventLoop::EventLoop(std::size_t max_fds) noexcept
     // Timer pool sized for idle + ws-ping timers per connection (2 slots
     // per fd) + slack, so schedule() cannot starve at max connections.
@@ -95,9 +105,7 @@ std::uint64_t EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallb
 
     epoll_event ev{};
     ev.data.u64 = handle;
-    ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
-                ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
+    ev.events = epoll_mask(events);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev) != 0) {
         // Roll the slot back to the free list (bump generation so any
         // handle minted from this attempt can never validate).
@@ -123,9 +131,7 @@ bool EventLoop::modify_handle(std::uint64_t handle, std::uint32_t events) noexce
     if (e->events == events) return true; // skip redundant syscall
     epoll_event ev{};
     ev.data.u64 = handle;
-    ev.events = ((events & kEvRead) ? static_cast<std::uint32_t>(EPOLLIN) : 0u) |
-                ((events & kEvWrite) ? static_cast<std::uint32_t>(EPOLLOUT) : 0u) |
-                static_cast<std::uint32_t>(EPOLLERR | EPOLLHUP | EPOLLET);
+    ev.events = epoll_mask(events);
     if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, e->fd, &ev) != 0) return false;
     e->events = events;
     return true;
@@ -166,6 +172,7 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
         }
     }
     if (n == 0) n = ::epoll_wait(epoll_fd_, evs, kMaxEvents, timeout_ms);
+    if (n < 0 && errno == EINTR) n = 0;
     had_events_ = n > 0;
     if (n > 0) {
         // Dispatch directly from the kernel array. The handle embedded in
@@ -177,14 +184,17 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
             if (CHTTP_UNLIKELY(handle == 0)) { run_tasks(); continue; }
             FdEntry* ep = lookup(handle);
             if (!ep) continue;
-            const FdEntry e = *ep; // snapshot: callback may mutate slots_
-            if (!e.cb) continue;
+            // The callback can reallocate slots_. Read its arguments before
+            // dispatch and never touch the entry after the call.
+            const auto cb = ep->cb;
+            if (!cb) continue;
             std::uint32_t flags = kEvNone;
             if (evs[i].events & EPOLLIN)  flags |= kEvRead;
             if (evs[i].events & EPOLLOUT) flags |= kEvWrite;
             if (evs[i].events & EPOLLERR) flags |= kEvError;
             if (evs[i].events & EPOLLHUP) flags |= kEvHup;
-            e.cb(e.fd, flags, e.user_data);
+            if (evs[i].events & EPOLLRDHUP) flags |= kEvReadClosed;
+            cb(ep->fd, flags, ep->user_data);
         }
     }
     if (now_ms_hint == 0 || timers_.needs_tick(now_ms_hint)) {
@@ -194,10 +204,12 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
 }
 
 void EventLoop::run() noexcept {
+    if (epoll_fd_ < 0) return; // epoll creation failed
     running_.store(true, std::memory_order_release);
     while (running_.load(std::memory_order_acquire)) {
-        poll_once(10);
+        if (poll_once(10) < 0) break;
     }
+    running_.store(false, std::memory_order_release);
 }
 
 } // namespace chttp

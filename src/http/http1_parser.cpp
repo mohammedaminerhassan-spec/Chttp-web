@@ -228,6 +228,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                                        std::size_t& consumed) noexcept {
     consumed = 0;
     out.reset();
+    if (buf.empty()) return ParseResult::Incomplete;
 
     const char* data = buf.data();
     const std::size_t len = buf.size();
@@ -478,6 +479,7 @@ ParseResult Http1Parser::parse_request_incremental(std::string_view buf, HttpReq
                                                    std::size_t& consumed,
                                                    IncrementalState& st) noexcept {
     consumed = 0;
+    if (buf.empty()) return ParseResult::Incomplete;
     const char* data = buf.data();
     const std::size_t len = buf.size();
     const char* end = data + len;
@@ -676,6 +678,7 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
                                         std::size_t& consumed, bool head_only) noexcept {
     consumed = 0;
     out.reset();
+    if (buf.empty()) return ParseResult::Incomplete;
 
     const char* data = buf.data();
     const std::size_t len = buf.size();

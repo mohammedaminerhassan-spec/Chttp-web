@@ -17,7 +17,8 @@ enum EventFlags : std::uint32_t {
     kEvRead  = 1u << 0,
     kEvWrite = 1u << 1,
     kEvError = 1u << 2,
-    kEvHup   = 1u << 3
+    kEvHup   = 1u << 3,
+    kEvReadClosed = 1u << 4 // Opt-in peer write shutdown (EPOLLRDHUP)
 };
 
 using EventCallback = void (*)(chttp_socket_t fd, std::uint32_t events, void* user_data) noexcept;
@@ -70,10 +71,10 @@ public:
 
 private:
     struct FdEntry {
-        chttp_socket_t fd        = kInvalidSocket;
-        std::uint32_t  events    = 0;
         EventCallback  cb        = nullptr;
         void*          user_data = nullptr;
+        chttp_socket_t fd        = kInvalidSocket;
+        std::uint32_t  events    = 0;
         std::uint32_t  gen       = 1;
         bool           in_use    = false;
     };

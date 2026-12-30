@@ -262,9 +262,9 @@ private:
         RawBuf<char>                              send_buf;
         ws::BroadcastHub                          ws_hub;
         std::string                               ws_reply_scratch;
-        // Reusable grow-only scratch for oversized responses (no malloc
-        // per large request after warmup; capacity = high-water mark).
+        // Reuse moderate allocations and release exceptional peaks.
         std::string                               tx_scratch;
+        static constexpr std::size_t kScratchLimit = 256 * 1024;
         // Worker-owned TLS scratch (lazily allocated on first TLS event:
         // 0 B / 0 RSS for plain HTTP workers, avoids 16 KB stack arrays on TLS).
         RawBuf<std::uint8_t>                      tls_plain;
@@ -274,6 +274,7 @@ private:
         // churn per split request.
         std::vector<std::string*>                 free_partial_bufs;
         std::vector<Http1Parser::IncrementalState*> free_inc_states;
+        std::size_t                               cached_partial_capacity = 0;
         std::size_t                               partial_bytes = 0; // logical bytes in checked-out partial buffers
         Connection*                               conn_head = nullptr; // active connections (graceful drain on stop)
 
@@ -281,6 +282,7 @@ private:
             if (!free_partial_bufs.empty()) {
                 std::string* p = free_partial_bufs.back();
                 free_partial_bufs.pop_back();
+                cached_partial_capacity -= p->capacity();
                 return p;
             }
             return new (std::nothrow) std::string();
@@ -289,9 +291,11 @@ private:
             if (!p) return;
             partial_bytes -= p->size();
             p->clear();
-            if (p->capacity() > 262144) {
-                delete p; // return truly huge buffers to the OS
+            if (free_partial_bufs.size() >= 64 ||
+                p->capacity() > kScratchLimit - cached_partial_capacity) {
+                delete p;
             } else {
+                cached_partial_capacity += p->capacity();
                 free_partial_bufs.push_back(p);
             }
         }
@@ -344,8 +348,8 @@ private:
         struct RouteSlot {
             std::uint64_t      lo    = 0;
             std::uint64_t      hi    = 0;
-            std::size_t        len   = 0;
             const RouteEntry*  entry = nullptr;
+            std::uint8_t       len   = 0;
             HttpMethod         method = HttpMethod::UNKNOWN;
             bool               valid  = false;
         };
@@ -354,7 +358,7 @@ private:
         // Reusable per-worker request/response scratch (avoids ~4.9 KB stack
         // construction/destruction on every recv() and keeps them hot in L1).
         // Exact key for req_scratch views into recv_buf at offset zero.
-        // Only a short, static GET with a single Host field qualifies.
+        // Reuse only after comparing every byte of the validated GET.
         char get_key[128];
         std::size_t get_size = 0;
         const RouteEntry* get_entry = nullptr;
@@ -411,6 +415,7 @@ private:
     [[nodiscard]] std::size_t queued_tx_bytes(const Connection* conn) const noexcept {
         return conn->pending_tx ? conn->pending_tx->size() - conn->tx_offset : 0;
     }
+    void reclaim_sent_prefix(Connection* conn) noexcept;
     void set_read_interest(Connection* conn, bool want_read) noexcept;
     void maybe_resume_read(Connection* conn) noexcept;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)

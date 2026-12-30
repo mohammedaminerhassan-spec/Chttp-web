@@ -158,6 +158,9 @@ static void test_http1_parser_and_builder() {
 
     HttpRequest req;
     std::size_t consumed = 0;
+    consumed = 1;
+    CHECK(Http1Parser::parse_request(std::string_view{}, req, consumed) == ParseResult::Incomplete);
+    CHECK(consumed == 0);
     CHECK(Http1Parser::parse_request(raw_req, req, consumed) == ParseResult::Complete);
     CHECK(consumed == raw_req.size());
     CHECK(req.method == HttpMethod::POST);
@@ -176,6 +179,9 @@ static void test_http1_parser_and_builder() {
 
     HttpResponseView rv;
     std::size_t rcons = 0;
+    rcons = 1;
+    CHECK(Http1Parser::parse_response(std::string_view{}, rv, rcons) == ParseResult::Incomplete);
+    CHECK(rcons == 0);
     CHECK(Http1Parser::parse_response(resp_wire, rv, rcons) == ParseResult::Complete);
     CHECK(rv.status_code == 200);
     CHECK(rv.body == "{\"ok\":true}");
@@ -278,6 +284,9 @@ static void test_http1_parser_and_builder() {
         Http1Parser::IncrementalState st;
         HttpRequest ireq;
         std::size_t ic = 0;
+        ic = 1;
+        CHECK(Http1Parser::parse_request_incremental(std::string_view{}, ireq, ic, st) == ParseResult::Incomplete);
+        CHECK(ic == 0);
         constexpr std::string_view full = "POST /inc?q=2 HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
         ParseResult res = ParseResult::Incomplete;
         std::string acc;
@@ -692,7 +701,8 @@ static void test_split_request() {
     server.router().post("/chunks", [](const HttpRequest& req, Response& res) { res.text(req.body); });
     int hits = 0;
     server.router().get("/count", [&](const HttpRequest& req, Response& res) {
-        res.text(std::to_string(++hits) + std::string(req.get_header("Host")) + "-" + std::string(req.query));
+        res.text(std::to_string(++hits) + std::string(req.get_header("Host")) + "-" +
+                 std::string(req.query) + std::string(req.get_header("X-Value")));
     });
     CHECK(server.bind());
     CHECK(server.start_async());
@@ -749,9 +759,24 @@ static void test_split_request() {
     CHECK(read_until("3y-"));
     CHECK(send_str("GET /count?q HTTP/1.1\r\nHost: y\r\n\r\n"));
     CHECK(read_until("4y-q"));
+    // Identical requests must still invoke the handler. A single changed
+    // header byte must invalidate the cached request and expose the new value.
+    for (auto expected : {"5y-qa", "6y-qa"}) {
+        CHECK(send_str("GET /count?q HTTP/1.1\r\nHost: y\r\nX-Value: a\r\n\r\n"));
+        CHECK(read_until(expected));
+    }
+    CHECK(send_str("GET /count?q HTTP/1.1\r\nHost: y\r\nX-Value: b\r\n\r\n"));
+    CHECK(read_until("7y-qb"));
+    // A write-half-close still permits the response, then EOF.
+    CHECK(send_str("GET /target HTTP/1.1\r\nHost: x\r\n\r\n"));
+    CHECK(raw.shutdown(1));
+    CHECK(read_until("ok-target"));
+    std::uint8_t eof_buf[64];
+    std::size_t eof_bytes = 0;
+    CHECK(raw.recv_some(eof_buf, sizeof(eof_buf), eof_bytes) == IoResult::Eof);
     server.request_stop();
     server.stop();
-    CHECK(hits == 4);
+    CHECK(hits == 7);
 }
 
 static void test_simd_dispatch() {
@@ -1435,8 +1460,30 @@ static void test_read_backpressure() {
         pos += 100000;
     }
     CHECK(pos == wire.size());
-    server.stop();
     CHECK(handled == 20);
+    // Half-close with a small send buffer; queued output must drain before EOF.
+    const std::string half_req = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+    sent = 0;
+    CHECK(c.send_some(reinterpret_cast<const std::uint8_t*>(half_req.data()), half_req.size(), sent) == IoResult::Ok);
+    CHECK(sent == half_req.size());
+    CHECK(c.shutdown(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    wire.clear();
+    eof = false;
+    while (wire.size() < 200000u) {
+        std::size_t nr = 0;
+        const IoResult rr = c.recv_some(buf, sizeof(buf), nr);
+        if (rr == IoResult::Eof) { eof = true; break; }
+        if (rr != IoResult::Ok) break;
+        wire.append(reinterpret_cast<const char*>(buf), nr);
+    }
+    CHECK(eof);
+    CHECK(wire.starts_with("HTTP/1.1 200 OK"));
+    const auto half_end = wire.find("\r\n\r\n");
+    CHECK(half_end != std::string::npos);
+    if (half_end != std::string::npos) CHECK(wire.size() == half_end + 4 + 100000);
+    server.stop();
+    CHECK(handled == 21);
 }
 
 static void test_event_loop_failed_modify_state() {
