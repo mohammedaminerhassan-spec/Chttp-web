@@ -235,32 +235,36 @@ int main() {
             }
             const long idle_kb = read_rss_kb();
             std::atomic<int> errs{0};
-            std::atomic<long long> total_ns{0};
+            std::atomic<long long> total_ns{0}, successes{0};
             std::vector<std::thread> pool;
             const auto t0 = steady_now_ns();
             for (auto& cp : clients) {
                 ws::WsClient* c = cp.get();
-                pool.emplace_back([c, &errs, &total_ns]() {
+                pool.emplace_back([c, &errs, &total_ns, &successes]() {
+                    long long local_ns = 0, done = 0;
                     for (int i = 0; i < kIters; ++i) {
                         const auto s0 = steady_now_ns();
-                        if (!c->send_text("hello-ws")) { ++errs; return; }
+                        if (!c->send_text("hello-ws")) { ++errs; break; }
                         ws::Opcode rop = ws::Opcode::Binary;
                         std::string rmsg;
-                        if (!c->recv_message(rop, rmsg) || rop != ws::Opcode::Text || rmsg != "hello-ws") { ++errs; return; }
-                        total_ns += static_cast<long long>(steady_now_ns() - s0);
+                        if (!c->recv_message(rop, rmsg) || rop != ws::Opcode::Text || rmsg != "hello-ws") { ++errs; break; }
+                        local_ns += static_cast<long long>(steady_now_ns() - s0);
+                        ++done;
                     }
+                    total_ns += local_ns;
+                    successes += done;
                 });
             }
             for (auto& th : pool) th.join();
             const double sec = static_cast<double>(steady_now_ns() - t0) / 1e9;
             const long peak_kb = read_rss_kb();
             const ServerStats st = server.stats();
-            const long long ops = static_cast<long long>(connected) * kIters - errs.load();
+            const long long ops = successes.load();
             const double rps = sec > 0 ? static_cast<double>(ops) / sec : 0;
             const double avg_us = ops > 0 ? (total_ns.load() / static_cast<double>(ops)) / 1000.0 : 0;
             std::printf("\n  WS echo (%d conns)             : %8.0f msg/s  (avg %.1f us/op, errs=%d)\n",
                         connected, rps, avg_us, errs.load());
-            std::printf("  WS RSS idle/peak (process)     : %ld KB / %ld KB (conn %zu B, active %llu, pool %zu B)\n",
+            std::printf("  WS RSS idle/end (process)     : %ld KB / %ld KB (conn %zu B, active %llu, pool %zu B)\n",
                         idle_kb, peak_kb, st.conn_struct_size,
                         static_cast<unsigned long long>(st.active_conns), st.pool_bytes);
             for (auto& cp : clients) cp->close();

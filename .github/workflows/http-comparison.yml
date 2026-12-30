@@ -1,13 +1,14 @@
 name: HTTP performance comparison
 on:
   push:
-    branches: [perf/http-comparison]
+    branches: [perf/http-comparison, perf/measure-http]
+    paths-ignore: ['benchmarks/techempower/**', '.github/workflows/techempower.yml', '**.md']
   workflow_dispatch:
     inputs:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '3c54b2ef6c85ad789e5601d71969b3ea51388edc'
+        default: 'a266e6603a3b93d9c8acaedab96263d01d28890e'
 
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '3c54b2ef6c85ad789e5601d71969b3ea51388edc' }}
+      BASELINE: ${{ inputs.baseline || 'a266e6603a3b93d9c8acaedab96263d01d28890e' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -30,8 +31,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang lld ninja-build libssl-dev liburing-dev wrk
       - name: Run HTTP and reactor tests with sanitizers
         run: |
+          bash -n benchmarks/arena/run_arena.sh
           flags="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHTTP_BUILD_BENCHMARKS=OFF \
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCHTTP_BUILD_BENCHMARKS=ON \
             -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" -DCMAKE_EXE_LINKER_FLAGS="$flags"
           cmake --build build --parallel
           ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build --output-on-failure
@@ -54,19 +56,24 @@ jobs:
           set -euo pipefail
           echo "$(nproc) CPUs, $(lscpu | awk -F: '/Model name/ {print $2; exit}')" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Baseline $BASELINE, candidate $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "Shared host, $(nproc) server workers and two wrk threads. Each row is one 5s trial. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
+          echo "Shared host, two wrk threads. Each row is one 3s trial. Layout shows server worker count. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
           {
             echo
-            echo '| Revision | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
-            echo '|---|---:|---|---|---:|---:|---:|---:|---:|---:|'
+            echo '| Revision | Workers | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
+            echo '|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|'
           } >> "$GITHUB_STEP_SUMMARY"
           tick_rate=$(getconf CLK_TCK)
           url=http://127.0.0.1:18200
           run_trial() {
-            local version=$1 spin=$2 mode=$3
+            local version=$1 spin=$2 mode=$3 workers=$4
             local -a opts=()
+            local kinds=(plain-32 plain pipeline json)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
-            env "${opts[@]}" THREADS="$(nproc)" SPIN_ITERS="$spin" PORT=18200 \
+            if [[ "$mode" == routes ]]; then
+              opts+=(ROUTE_SET=1)
+              kinds=(routes routes-x16)
+            fi
+            env "${opts[@]}" THREADS="$workers" SPIN_ITERS="$spin" PORT=18200 \
               "$RUNNER_TEMP/$version-build/bench_chttp" &
             local pid=$!
             trap "kill $pid 2>/dev/null || true" EXIT
@@ -74,27 +81,50 @@ jobs:
               "$url/plaintext" -o "$RUNNER_TEMP/body"
             test "$(cat "$RUNNER_TEMP/body")" = 'Hello, World!'
             kill -0 "$pid"
-            test "$(curl -fsS "$url/json")" = '{"message":"Hello, World!"}'
+            test "$(curl -fsS -D "$RUNNER_TEMP/json_headers" "$url/json")" = '{"message":"Hello, World!"}'
             if [[ "$mode" == headers ]]; then
               grep -qi '^Server: Chttp' "$RUNNER_TEMP/headers"
               grep -qi '^Date: ' "$RUNNER_TEMP/headers"
+              grep -qi '^Content-Type: text/plain' "$RUNNER_TEMP/headers"
+              grep -qi '^Content-Type: application/json' "$RUNNER_TEMP/json_headers"
+              grep -qi '^Date: ' "$RUNNER_TEMP/json_headers"
+              grep -qi '^Server: Chttp' "$RUNNER_TEMP/json_headers"
             fi
-            wrk -t2 -c256 -d2s "$url/plaintext" >/dev/null
-            for kind in plain-32 plain pipeline json; do
-              local -a args=()
+            if [[ "$mode" == routes ]]; then
+              python3 - <<'PY'
+          import http.client
+          c = http.client.HTTPConnection('127.0.0.1', 18200, timeout=5)
+          for i in range(1000, 1512):
+              c.request('GET', f'/api/v1/{i}/summary')
+              r = c.getresponse()
+              if r.status != 200 or r.read() != str(i).encode():
+                  raise SystemExit(f'wrong response for route {i}')
+          c.close()
+          PY
+              wrk -t2 -c256 -d2s -s benchmarks/arena/routes.lua "$url/" >/dev/null
+            else
+              wrk -t2 -c256 -d2s "$url/plaintext" >/dev/null
+            fi
+            for kind in "${kinds[@]}"; do
+              local -a args=() script_args=()
               local path=plaintext
               local conns=256
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
+              if [[ "$mode" == routes ]]; then
+                args=(-s benchmarks/arena/routes.lua)
+                path=""
+                if [[ "$kind" == routes-x16 ]]; then script_args=(-- 16); fi
+              fi
               echo "RESULT $version $spin $mode $kind"
               local start_ticks end_ticks peak_kib
               start_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
-              wrk -t2 -c"$conns" -d5s --latency "${args[@]}" "$url/$path" | tee "$RUNNER_TEMP/wrk"
+              wrk -t2 -c"$conns" -d3s --latency "${args[@]}" "$url/$path" "${script_args[@]}" | tee "$RUNNER_TEMP/wrk"
               end_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
               peak_kib=$(awk '/^VmHWM:/ {print $2}' "/proc/$pid/status")
               if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$RUNNER_TEMP/wrk"; then exit 1; fi
-              awk -v version="$version" -v spin="$spin" -v mode="$mode" -v kind="$kind" \
+              awk -v workers="$workers" -v version="$version" -v spin="$spin" -v mode="$mode" -v kind="$kind" \
                   -v conns="$conns" -v ticks="$((end_ticks - start_ticks))" -v hz="$tick_rate" -v peak="$peak_kib" '
                 $1 == "Latency" && $2 != "Distribution" { mean=$2 }
                 $1 == "99%" { p99=$2 }
@@ -102,19 +132,20 @@ jobs:
                 $1 == "Requests/sec:" { rps=$2 }
                 END {
                   if (count <= 0 || rps <= 0 || !mean || !p99) exit 1
-                  if (kind == "pipeline") mean=p99="n/a"
-                  printf "| %s | %s | %s | %s | %s | %.0f | %s | %s | %.0f | %s |\n", \
-                    version, spin, mode, kind, conns, rps, mean, p99, 1e9*ticks/hz/count, peak
+                  if (kind == "pipeline" || kind == "routes-x16") mean=p99="n/a"
+                  printf "| %s | %s | %s | %s | %s | %s | %.0f | %s | %s | %.0f | %s |\n", \
+                    version, workers, spin, mode, kind, conns, rps, mean, p99, 1e9*ticks/hz/count, peak
                 }' "$RUNNER_TEMP/wrk" | tee -a "$GITHUB_STEP_SUMMARY"
             done
             kill "$pid"
             wait "$pid"
             trap - EXIT
           }
-          for mode in minimal headers; do
-            for spin in 32 0; do
-              for version in base candidate candidate base; do
-                run_trial "$version" "$spin" "$mode"
-              done
-            done
+          # Pair the same binaries at equal worker counts. On shared runners
+          # also measure leaving two CPUs worth of capacity for wrk.
+          cpus=$(nproc)
+          reduced=$((cpus > 2 ? cpus - 2 : 1))
+          for version in base candidate candidate base; do
+            run_trial "$version" 32 headers "$cpus"
+            run_trial "$version" 32 headers "$reduced"
           done

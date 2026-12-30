@@ -263,12 +263,9 @@ TcpSocket TcpSocket::accept_one() noexcept {
     return client;
 }
 
-TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
+static TcpSocket connect_address(sockaddr_storage addr, socklen_t addrlen,
                                  std::uint32_t timeout_ms, bool nonblocking) noexcept {
-    sockaddr_storage addr{};
-    socklen_t addrlen = 0;
-    if (!resolve_host(host, port, false, addr, addrlen)) return {};
-    const int family = addr.ss_family != 0 ? addr.ss_family : AF_INET;
+    const int family = addr.ss_family;
 
     const int s = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (s < 0) return {};
@@ -310,6 +307,36 @@ TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
 
     if (!nonblocking && !sock.set_nonblocking(false)) return {};
     return sock;
+}
+
+TcpSocket TcpSocket::connect_tcp(std::string_view host, std::uint16_t port,
+                                 std::uint32_t timeout_ms, bool nonblocking) noexcept {
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+    if (resolve_ipv4(host, port, false, addr, len) || resolve_ipv6(host, port, false, addr, len))
+        return connect_address(addr, len, timeout_ms, nonblocking);
+
+    const auto deadline = steady_now_ms() + timeout_ms;
+    addrinfo hints{}, *list = nullptr;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (::getaddrinfo(std::string(host).c_str(), std::to_string(port).c_str(), &hints, &list) != 0)
+        return {};
+    TcpSocket result;
+    for (auto* item = list; item; item = item->ai_next) {
+        if (!item->ai_addr || item->ai_addrlen > sizeof(addr)) continue;
+        std::memcpy(&addr, item->ai_addr, item->ai_addrlen);
+        auto remaining = timeout_ms;
+        if (timeout_ms) {
+            const auto now = steady_now_ms();
+            if (now >= deadline) break;
+            remaining = static_cast<std::uint32_t>(deadline - now);
+        }
+        result = connect_address(addr, item->ai_addrlen, remaining, nonblocking);
+        if (result.valid()) break;
+    }
+    ::freeaddrinfo(list);
+    return result;
 }
 
 IoResult TcpSocket::recv_some(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
@@ -443,6 +470,11 @@ struct DnsPool {
                 e.addr = ss;
                 e.len = static_cast<std::uint32_t>(slen);
                 e.expire_ms = steady_now_ms() + 30000;
+                if (cache.size() >= 4096) {
+                    const auto now = steady_now_ms();
+                    std::erase_if(cache, [now](const auto& kv) { return kv.second.expire_ms <= now; });
+                    if (cache.size() >= 4096) cache.erase(cache.begin());
+                }
                 cache[key] = e;
             }
             if (job.cb) job.cb(job.user, ok, ok ? static_cast<const void*>(&ss) : nullptr,
@@ -486,6 +518,7 @@ bool dns_resolve_async(std::string_view host, std::uint16_t port, DnsCallback cb
                 hit_addr = it->second.addr;
                 hit_len = it->second.len;
             } else {
+                if (pool.queue.size() >= 4096) return false;
                 pool.cache.erase(it);
                 DnsPool::Job job;
                 job.host = std::string(host);
@@ -495,6 +528,7 @@ bool dns_resolve_async(std::string_view host, std::uint16_t port, DnsCallback cb
                 pool.queue.push_back(std::move(job));
             }
         } else {
+            if (pool.queue.size() >= 4096) return false;
             DnsPool::Job job;
             job.host = std::string(host);
             job.port = port;

@@ -49,8 +49,8 @@ struct ClientResponse {
 class HttpClient {
 public:
     explicit HttpClient(std::uint32_t timeout_ms = 5000, bool verify_tls = true,
-                        bool follow_redirects = false) noexcept
-        : timeout_ms_(timeout_ms), verify_tls_(verify_tls), follow_redirects_(follow_redirects) {}
+                        bool follow_redirects = false, std::size_t max_response_bytes = 64u << 20) noexcept
+        : timeout_ms_(timeout_ms), verify_tls_(verify_tls), follow_redirects_(follow_redirects), max_response_bytes_(max_response_bytes) {}
     ~HttpClient() { disconnect(); }
 
     HttpClient(const HttpClient&) = delete;
@@ -98,6 +98,8 @@ private:
         bool                        use_tls = false;
         std::string                 host;
         std::uint16_t               port = 0;
+        std::uint32_t               read_timeout = 0;
+        std::uint64_t               read_deadline = 0;
         std::string                 recv_buf;
     };
 
@@ -132,6 +134,7 @@ private:
     std::uint32_t     timeout_ms_;
     bool              verify_tls_;
     std::atomic<bool> follow_redirects_;
+    const std::size_t max_response_bytes_; // wire body, including chunk framing
     std::atomic<bool> tls_ready_{false};
     std::mutex        tls_mutex_;
     TlsContext        tls_ctx_;

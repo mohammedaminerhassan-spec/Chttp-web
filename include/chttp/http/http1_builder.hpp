@@ -111,7 +111,7 @@ public:
                                                        std::optional<std::size_t> content_length_override = std::nullopt,
                                                        bool send_date = true) noexcept {
         reset();
-        if ((extra_count > 0 && !extra) || status_code < 100 || status_code > 999) {
+        if ((extra_count > 0 && !extra) || status_code < 100 || status_code > 599) {
             overflow_ = true;
             return {};
         }
@@ -133,6 +133,17 @@ public:
         if (CHTTP_LIKELY(send_date)) {
             DateCache::refresh(); // never emit a stale Date outside the server loop
             write_raw(DateCache::header_line());
+        }
+        if (CHTTP_UNLIKELY(status_code < 200 || status_code == 204 || status_code == 304)) {
+            if (status_code == 304 && content_length_override) {
+                write_raw("Content-Length: ", 16);
+                write_uint(*content_length_override);
+                write_raw("\r\n", 2);
+            }
+            if (!keep_alive) write_raw("Connection: close\r\n", 19);
+            for (std::size_t i = 0; i < extra_count; ++i) write_header(extra[i].name, extra[i].value);
+            write_raw("\r\n", 2);
+            return overflow_ ? std::string_view{} : view();
         }
         if (!content_type.empty()) {
             write_raw("Content-Type: ", 14);

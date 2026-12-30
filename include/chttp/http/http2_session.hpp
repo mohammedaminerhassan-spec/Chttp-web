@@ -10,7 +10,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace chttp::h2 {
@@ -36,7 +35,8 @@ public:
 
     using RequestHandler = std::function<void(std::uint32_t stream_id, const HttpRequest& req, Response& res)>;
 
-    explicit Session(Role role = Role::Server, Settings local = {}) noexcept;
+    explicit Session(Role role = Role::Server, Settings local = {},
+                     std::size_t max_body_size = 1024 * 1024) noexcept;
     ~Session();
 
     Session(const Session&) = delete;
@@ -125,6 +125,9 @@ private:
     void release_stream(StreamBuffer* sb) noexcept;
     void erase_stream(std::uint32_t stream_id) noexcept;
 
+    // Retained input and unsent DATA across all streams on this connection.
+    static constexpr std::size_t kBufferedLimit = 64u << 20;
+    std::size_t buffered_bytes_ = 0;
     Role                                       role_;
     Settings                                   local_settings_;
     Settings                                   peer_settings_;
@@ -136,14 +139,104 @@ private:
     std::uint32_t                              last_stream_id_   = 0;
     std::int32_t                               conn_send_window_ = 65535;
     std::int32_t                               conn_recv_window_ = 65535;
-    std::size_t                                max_body_size_    = 1024 * 1024;
+    std::size_t                                max_body_size_;
     std::size_t                                in_off_           = 0;
     std::size_t                                out_off_          = 0;
     std::uint32_t                              expect_continuation_sid_ = 0;
     std::vector<std::uint8_t>                  in_buf_;
     std::vector<std::uint8_t>                  out_buf_;
     std::vector<std::uint8_t>                  hpack_scratch_;
-    std::unordered_map<std::uint32_t, StreamBuffer*> streams_;
+    // Flat open-addressing stream table: zero malloc/free per stream after
+    // warmup (HTTP/2 stream IDs are 31-bit non-zero, so 0=empty and
+    // 0x80000000u=tombstone never collide with valid IDs).
+    struct StreamMap {
+        static constexpr std::uint32_t kEmpty     = 0u;
+        static constexpr std::uint32_t kTombstone = 0x80000000u;
+        struct Slot {
+            std::uint32_t id = kEmpty;
+            StreamBuffer* sb = nullptr;
+        };
+        std::vector<Slot> slots;
+        std::size_t       count = 0;
+        std::size_t       used  = 0;
+
+        [[nodiscard]] std::size_t size() const noexcept { return count; }
+        [[nodiscard]] bool empty() const noexcept { return count == 0; }
+
+        void rehash(std::size_t new_cap) noexcept {
+            std::vector<Slot> next;
+            next.resize(new_cap);
+            const std::size_t mask = new_cap - 1;
+            for (const auto& s : slots) {
+                if (s.id == kEmpty || s.id == kTombstone) continue;
+                std::size_t idx = (static_cast<std::size_t>(s.id) * 0x9e3779b1u) & mask;
+                while (next[idx].id != kEmpty) idx = (idx + 1) & mask;
+                next[idx] = s;
+            }
+            slots.swap(next);
+            used = count;
+        }
+
+        [[nodiscard]] StreamBuffer* find(std::uint32_t id) const noexcept {
+            if (count == 0 || slots.empty()) return nullptr;
+            const std::size_t mask = slots.size() - 1;
+            std::size_t idx = (static_cast<std::size_t>(id) * 0x9e3779b1u) & mask;
+            for (;;) {
+                const Slot& s = slots[idx];
+                if (s.id == kEmpty) return nullptr;
+                if (s.id == id) return s.sb;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        bool emplace(std::uint32_t id, StreamBuffer* sb) noexcept {
+            if (slots.empty()) {
+                rehash(16);
+            } else if ((used + 1) * 10 >= slots.size() * 7) {
+                const std::size_t next_cap = (count * 2 >= slots.size()) ? slots.size() * 2 : slots.size();
+                rehash(next_cap);
+            }
+            const std::size_t mask = slots.size() - 1;
+            std::size_t idx = (static_cast<std::size_t>(id) * 0x9e3779b1u) & mask;
+            std::size_t first_tomb = slots.size();
+            for (;;) {
+                Slot& s = slots[idx];
+                if (s.id == kEmpty) {
+                    const std::size_t dst = (first_tomb < slots.size()) ? first_tomb : idx;
+                    if (slots[dst].id == kEmpty) ++used;
+                    slots[dst] = Slot{id, sb};
+                    ++count;
+                    return true;
+                }
+                if (s.id == id) {
+                    s.sb = sb;
+                    return false;
+                }
+                if (s.id == kTombstone && first_tomb == slots.size()) first_tomb = idx;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        StreamBuffer* erase(std::uint32_t id) noexcept {
+            if (count == 0 || slots.empty()) return nullptr;
+            const std::size_t mask = slots.size() - 1;
+            std::size_t idx = (static_cast<std::size_t>(id) * 0x9e3779b1u) & mask;
+            for (;;) {
+                Slot& s = slots[idx];
+                if (s.id == kEmpty) return nullptr;
+                if (s.id == id) {
+                    StreamBuffer* sb = s.sb;
+                    s.id = kTombstone;
+                    s.sb = nullptr;
+                    --count;
+                    return sb;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+    StreamMap                                  streams_;
+    std::size_t                                flush_cursor_ = 0;
     std::vector<StreamBuffer*>                 stream_pool_;
     RequestHandler                             on_request_;
 };

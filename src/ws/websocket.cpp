@@ -261,14 +261,22 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
     // RFC 6455 §5.5.1 / §7.4: Close payload must be 0 or >= 2 bytes with valid code & UTF-8 reason.
     if (out.opcode == Opcode::Close && out.payload_len > 0) {
         if (out.payload_len == 1) return DecodeStatus::Error;
+        std::uint8_t decoded[125];
+        const auto* payload = out.payload;
+        if (out.masked && !unmask_inplace) {
+            if (out.payload_len > sizeof(decoded)) return DecodeStatus::Error;
+            for (std::size_t i = 0; i < out.payload_len; ++i)
+                decoded[i] = out.payload[i] ^ out.mask_key[i & 3];
+            payload = decoded;
+        }
         const std::uint16_t code =
-            (static_cast<std::uint16_t>(out.payload[0]) << 8) | out.payload[1];
+            (static_cast<std::uint16_t>(payload[0]) << 8) | payload[1];
         const bool valid_code = (code >= 1000 && code <= 1003) ||
                                 (code >= 1007 && code <= 1011) ||
                                 (code >= 3000 && code <= 4999);
         if (!valid_code) return DecodeStatus::Error;
         if (out.payload_len > 2 &&
-            !validate_utf8({reinterpret_cast<const char*>(out.payload + 2), out.payload_len - 2})) {
+            !validate_utf8({reinterpret_cast<const char*>(payload + 2), out.payload_len - 2})) {
             return DecodeStatus::Error;
         }
     }

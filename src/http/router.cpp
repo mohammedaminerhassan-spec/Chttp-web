@@ -6,7 +6,11 @@
 #include <unordered_map>
 
 #include <fcntl.h>
-#include <sys/mman.h>
+#include <cerrno>
+#include <sys/syscall.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -69,7 +73,8 @@ std::string_view next_segment(std::string_view& path) noexcept {
 
 struct StaticCfg {
     std::filesystem::path root;
-    bool                  root_ok       = false;
+    int                   dir_fd        = -1;
+    ~StaticCfg() { if (dir_fd >= 0) ::close(dir_fd); }
     std::size_t           max_file_size = 0;
     std::uint64_t         cache_id      = 0;
 };
@@ -172,14 +177,14 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
     cfg->cache_id = g_next_static_cache_id.fetch_add(1, std::memory_order_relaxed);
     std::error_code ec;
     cfg->root = fs::canonical(fs::path(std::string(root_dir)), ec);
-    cfg->root_ok = !ec && fs::is_directory(cfg->root, ec);
+    if (!ec) cfg->dir_fd = ::open(cfg->root.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY);
 
     std::string pattern(url_prefix);
     if (pattern.empty() || pattern.back() != '/') pattern += '/';
     pattern += '*';
 
     RouteHandler handler = [cfg](const HttpRequest& req, Response& resp) {
-        if (!cfg->root_ok) {
+        if (cfg->dir_fd < 0) {
             resp.text("Not Found", 404);
             return;
         }
@@ -190,43 +195,19 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             return;
         }
 
-        // Per-worker mmap cache: first request for a file resolves +
-        // validates the canonical path and mmaps it (page-cache shared,
-        // zero-copy body view). Later requests cost one stat on the
-        // original path (detects atomic replacements) and serve straight
-        // from the mapping — no open/read syscalls, no string copies.
+        // Cache small snapshots. A concurrent truncate must never invalidate
+        // memory while the transport is reading it.
         struct CachedFile {
-            std::string path;
             dev_t device{};
             ino_t inode{};
-            int fd = -1;
-            const void* map = nullptr;
-            std::size_t len = 0;
-            std::int64_t mtime_sec = 0;
-            long mtime_nsec = 0;
+            timespec modified{}, changed{};
+            std::string bytes;
             const char* mime = nullptr;
-            CachedFile() noexcept = default;
-            CachedFile(const CachedFile&) = delete;
-            CachedFile& operator=(const CachedFile&) = delete;
-            CachedFile(CachedFile&& o) noexcept
-                : path(std::move(o.path)), device(o.device), inode(o.inode), fd(o.fd), map(o.map), len(o.len), mtime_sec(o.mtime_sec),
-                  mtime_nsec(o.mtime_nsec), mime(o.mime) {
-                o.fd = -1; o.map = nullptr; o.len = 0;
-            }
-            CachedFile& operator=(CachedFile&& o) noexcept {
-                if (this != &o) {
-                    if (map) ::munmap(const_cast<void*>(map), len);
-                    if (fd >= 0) ::close(fd);
-                    path = std::move(o.path); device = o.device; inode = o.inode;
-                    fd = o.fd; map = o.map; len = o.len;
-                    mtime_sec = o.mtime_sec; mtime_nsec = o.mtime_nsec; mime = o.mime;
-                    o.fd = -1; o.map = nullptr; o.len = 0;
-                }
-                return *this;
-            }
-            ~CachedFile() noexcept {
-                if (map) ::munmap(const_cast<void*>(map), len);
-                if (fd >= 0) ::close(fd);
+            bool same(const struct stat& st) const noexcept {
+                return device == st.st_dev && inode == st.st_ino &&
+                       bytes.size() == static_cast<std::size_t>(st.st_size) &&
+                       modified.tv_sec == st.st_mtim.tv_sec && modified.tv_nsec == st.st_mtim.tv_nsec &&
+                       changed.tv_sec == st.st_ctim.tv_sec && changed.tv_nsec == st.st_ctim.tv_nsec;
             }
         };
         struct SvHash {
@@ -239,7 +220,9 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             }
         };
         using FileCache = std::unordered_map<std::string, CachedFile, SvHash, std::equal_to<>>;
+        // Bound retention across mounts, including routers destroyed on this thread.
         thread_local std::unordered_map<std::uint64_t, FileCache> caches;
+        if (caches.size() >= 4 && !caches.contains(cfg->cache_id)) caches.erase(caches.begin());
         FileCache& cache = caches[cfg->cache_id];
 
         auto respond = [&](const char* mime, const void* ptr, std::size_t len) {
@@ -260,75 +243,73 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
                                      : std::string_view{};
         };
 
-        if (auto it = cache.find(rest); it != cache.end()) {
-            CachedFile& cf = it->second;
-            struct stat st {};
-            if (::stat(cf.path.c_str(), &st) == 0 && st.st_dev == cf.device &&
-                st.st_ino == cf.inode && static_cast<std::size_t>(st.st_size) == cf.len &&
-                static_cast<std::int64_t>(st.st_mtime) == cf.mtime_sec &&
-                st.st_mtim.tv_nsec == cf.mtime_nsec) {
-                respond(cf.mime, cf.map, cf.len);
-                return;
+        if (rest.front() == '/') { resp.text("Not Found", 404); return; }
+        const std::string name(rest);
+        int fd = -1;
+#if defined(SYS_openat2) && defined(RESOLVE_BENEATH)
+        struct open_how how {};
+        how.flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+        how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+        fd = static_cast<int>(::syscall(SYS_openat2, cfg->dir_fd, name.c_str(), &how, sizeof(how)));
+        if (fd < 0 && errno == ENOSYS)
+#endif
+        {
+            // Older kernels: walk relative to the directory, refusing symlinks.
+            int parent = cfg->dir_fd;
+            std::size_t start = 0;
+            for (;;) {
+                const auto slash = name.find('/', start);
+                const auto part = name.substr(start, slash - start);
+                const bool last = slash == std::string::npos;
+                const int next = part == ".." || part.empty() ? -1 :
+                    ::openat(parent, part.c_str(), O_NOFOLLOW | O_CLOEXEC | O_RDONLY |
+                             O_NONBLOCK | (last ? 0 : O_DIRECTORY));
+                if (parent != cfg->dir_fd) ::close(parent);
+                if (next < 0 || last) { fd = next; break; }
+                parent = next;
+                start = slash + 1;
             }
-            cache.erase(it); // stale (mtime/size changed or fd died): remap below
         }
-
-        std::error_code fec;
-        const fs::path candidate = cfg->root / fs::path(std::string(rest));
-        const fs::path canon = fs::canonical(candidate, fec);
-        if (fec || !fs::is_regular_file(canon, fec)) {
-            resp.text("Not Found", 404);
-            return;
-        }
-        // Symlink/traversal escape check: canonical target must stay inside
-        // the canonical root (relative() yields ".." components otherwise).
-        const fs::path rel = fs::relative(canon, cfg->root, fec);
-        if (fec || rel.empty() || *rel.begin() == "..") {
-            resp.text("Not Found", 404);
-            return;
-        }
-        const int fd = ::open(canon.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            resp.text("Not Found", 404);
-            return;
-        }
+        if (fd < 0) { resp.text("Not Found", 404); return; }
+        struct CloseFd { int fd; ~CloseFd() { ::close(fd); } } close_fd{fd};
         struct stat st {};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            ::close(fd);
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
             resp.text("Not Found", 404);
             return;
         }
-        const std::size_t size = static_cast<std::size_t>(st.st_size);
-        if (size > cfg->max_file_size) {
-            ::close(fd);
-            resp.text("Payload Too Large", 413);
-            return;
-        }
-        const void* map = nullptr;
-        if (size > 0) {
-            void* m = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-            if (m == MAP_FAILED) {
-                ::close(fd);
-                resp.text("Internal Server Error", 500);
+        const auto size = static_cast<std::size_t>(st.st_size);
+        if (size > cfg->max_file_size) { resp.text("Payload Too Large", 413); return; }
+        if (auto it = cache.find(rest); it != cache.end()) {
+            const auto& cf = it->second;
+            if (cf.same(st)) {
+                respond(cf.mime, cf.bytes.data(), size);
                 return;
             }
-            map = m;
+            cache.erase(it);
         }
-        if (cache.size() >= 1024) cache.erase(cache.begin());
-        const char* mime = mime_for_extension(canon.extension().string());
-        CachedFile cf;
-        cf.path = candidate.native();
-        cf.device = st.st_dev;
-        cf.inode = st.st_ino;
-        cf.fd = fd;
-        cf.map = map;
-        cf.len = size;
-        cf.mtime_sec = static_cast<std::int64_t>(st.st_mtime);
-        cf.mtime_nsec = static_cast<long>(st.st_mtim.tv_nsec);
-        cf.mime = mime;
-        auto inserted = cache.emplace(std::string(rest), std::move(cf));
-        const CachedFile& stored = inserted.first->second;
-        respond(stored.mime, stored.map, stored.len);
+        const char* mime = mime_for_extension(fs::path(name).extension().string());
+        if (req.method == HttpMethod::HEAD) { respond(mime, nullptr, size); return; }
+        CachedFile cf{st.st_dev, st.st_ino, st.st_mtim, st.st_ctim, {}, mime};
+        cf.bytes.resize(size);
+        for (std::size_t off = 0; off < size;) {
+            auto n = ::read(fd, cf.bytes.data() + off, size - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { resp.text("Service Unavailable", 503); return; }
+            off += static_cast<std::size_t>(n);
+        }
+        if (::fstat(fd, &st) != 0 || !cf.same(st)) {
+            resp.text("Service Unavailable", 503);
+            return;
+        }
+        if (size > 32768 || name.size() > 1024) {
+            respond(mime, cf.bytes.data(), size);
+            resp.body_owned = std::move(cf.bytes);
+            resp.body_view = resp.body_owned;
+            return;
+        }
+        if (cache.size() >= 128) cache.erase(cache.begin());
+        const auto& stored = cache.emplace(name, std::move(cf)).first->second;
+        respond(mime, stored.bytes.data(), size);
     };
 
     add(HttpMethod::GET, pattern, handler);

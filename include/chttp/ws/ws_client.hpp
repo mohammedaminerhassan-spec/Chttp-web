@@ -58,7 +58,7 @@ private:
     std::vector<std::uint8_t> recv_buf_;
     std::size_t               recv_off_ = 0;
     std::vector<std::uint8_t> send_buf_;
-    std::uint32_t             mask_seq_ = 0x13579BDFu;
+
 };
 
 } // namespace chttp::ws

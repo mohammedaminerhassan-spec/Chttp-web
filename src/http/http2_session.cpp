@@ -1,4 +1,5 @@
 #include "chttp/http/http2_session.hpp"
+#include "chttp/http/http1_parser.hpp"
 
 #include <charconv>
 #include <cstring>
@@ -19,11 +20,12 @@ namespace {
 
 } // namespace
 
-Session::Session(Role role, Settings local) noexcept
+Session::Session(Role role, Settings local, std::size_t max_body_size) noexcept
     : role_(role)
     , local_settings_(local)
     , hpack_enc_(local.header_table_size)
-    , hpack_dec_(local.header_table_size) {
+    , hpack_dec_(local.header_table_size)
+    , max_body_size_(max_body_size) {
     hpack_dec_.set_max_header_list_size(local.max_header_list_size);
     // The connection-level receive window always starts at 65,535 bytes.
     // SETTINGS_INITIAL_WINDOW_SIZE changes stream windows only.
@@ -43,7 +45,9 @@ Session::Session(Role role, Settings local) noexcept
 }
 
 Session::~Session() {
-    for (auto& kv : streams_) delete kv.second;
+    for (auto& s : streams_.slots) {
+        if (s.id != StreamMap::kEmpty && s.id != StreamMap::kTombstone) delete s.sb;
+    }
     for (auto* sb : stream_pool_) delete sb;
 }
 
@@ -73,12 +77,15 @@ Session::StreamBuffer* Session::acquire_stream() noexcept {
 
 void Session::release_stream(StreamBuffer* sb) noexcept {
     if (!sb) return;
+    buffered_bytes_ -= sb->body.size() + sb->pending_body.size();
     // acquire_stream resets all fields before reuse.
     // Retain a small pool (capacities stay warm); free beyond that so a
     // burst of huge streams cannot pin memory for the session's lifetime.
     constexpr std::size_t kMaxRetainedBody = 64 * 1024;
     if (stream_pool_.size() < 16 && sb->body.capacity() <= kMaxRetainedBody &&
-        sb->pending_body.capacity() <= kMaxRetainedBody) {
+        sb->pending_body.capacity() <= kMaxRetainedBody &&
+        sb->scratch.capacity() <= kMaxRetainedBody && sb->hdr_store.capacity() <= kMaxRetainedBody &&
+        sb->hpack_frag.capacity() <= kMaxRetainedBody) {
         stream_pool_.push_back(sb);
     } else {
         delete sb;
@@ -86,11 +93,8 @@ void Session::release_stream(StreamBuffer* sb) noexcept {
 }
 
 void Session::erase_stream(std::uint32_t stream_id) noexcept {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return;
-    StreamBuffer* sb = it->second;
-    streams_.erase(it);
-    release_stream(sb);
+    StreamBuffer* sb = streams_.erase(stream_id);
+    if (sb) release_stream(sb);
 }
 
 void Session::append_out(const std::uint8_t* data, std::size_t len) noexcept {
@@ -124,7 +128,47 @@ void Session::start() noexcept {
 bool Session::feed(const std::uint8_t* data, std::size_t len) noexcept {
     if (closed_) return false;
     if (len > 0 && !data) return false;
+
+    // Zero-copy fast path: when no partial frame is buffered and the client
+    // preface has already been validated, parse complete frames directly out
+    // of the caller's recv buffer and only retain any incomplete trailing bytes.
+    if (in_buf_.empty() && preface_received_) {
+        std::size_t pos = 0;
+        while (len - pos >= 9 && !closed_) {
+            FrameHeader hdr;
+            if (!parse_frame_header(data + pos, len - pos, hdr)) {
+                break;
+            }
+            if (hdr.length > local_settings_.max_frame_size) {
+                send_goaway(ErrorCode::FrameSizeError);
+                closed_ = true;
+                return false;
+            }
+            if (len - pos < 9 + hdr.length) {
+                break;
+            }
+            handle_frame(hdr, data + pos + 9);
+            pos += 9 + hdr.length;
+        }
+        if (!closed_ && pos < len) {
+            const std::size_t rem = len - pos;
+            if (rem > kBufferedLimit - buffered_bytes_) {
+                send_goaway(ErrorCode::EnhanceYourCalm);
+                closed_ = true;
+                return false;
+            }
+            in_buf_.insert(in_buf_.end(), data + pos, data + len);
+        }
+        return !closed_;
+    }
+
     if (len > 0) {
+        if (len > kBufferedLimit - buffered_bytes_ ||
+            in_buf_.size() - in_off_ > kBufferedLimit - len) {
+            send_goaway(ErrorCode::EnhanceYourCalm);
+            closed_ = true;
+            return false;
+        }
         in_buf_.insert(in_buf_.end(), data, data + len);
     }
 
@@ -192,13 +236,12 @@ void Session::handle_frame(const FrameHeader& hdr, const std::uint8_t* payload) 
                 closed_ = true;
                 return;
             }
-            auto it = streams_.find(hdr.stream_id);
-            if (it == streams_.end()) {
+            auto* sb = streams_.find(hdr.stream_id);
+            if (!sb) {
                 send_goaway(ErrorCode::ProtocolError);
                 closed_ = true;
                 return;
             }
-            StreamBuffer* sb = it->second;
             const std::size_t block_limit = max_compressed_header_block(local_settings_);
             if (sb->hpack_frag.size() > block_limit ||
                 hdr.length > block_limit - sb->hpack_frag.size()) {
@@ -272,17 +315,19 @@ void Session::handle_settings(const FrameHeader& hdr, const std::uint8_t* payloa
                                            static_cast<std::int64_t>(peer_settings_.initial_window_size);
                 peer_settings_.initial_window_size = val;
                 // RFC 9113 §6.9.2: adjust send_window of all existing streams.
-                for (auto& kv : streams_) {
-                    StreamBuffer* sb = kv.second;
-                    const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + delta;
-                    if (next > 0x7FFFFFFFLL ||
-                        next < (std::numeric_limits<std::int32_t>::min)()) {
-                        send_goaway(ErrorCode::FlowControlError);
-                        closed_ = true;
-                        return;
-                    }
-                    sb->meta.send_window = static_cast<std::int32_t>(next);
+            auto& s = streams_.slots;
+            for (std::size_t j = 0; j < s.size(); ++j) {
+                if (s[j].id == StreamMap::kEmpty || s[j].id == StreamMap::kTombstone) continue;
+                StreamBuffer* sb = s[j].sb;
+                const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + delta;
+                if (next > 0x7FFFFFFFLL ||
+                    next < (std::numeric_limits<std::int32_t>::min)()) {
+                    send_goaway(ErrorCode::FlowControlError);
+                    closed_ = true;
+                    return;
                 }
+                sb->meta.send_window = static_cast<std::int32_t>(next);
+            }
                 break;
             }
             case 0x5:
@@ -335,11 +380,29 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
         block_len -= 5;
     }
 
-    auto it = streams_.find(hdr.stream_id);
-    StreamBuffer* sb = nullptr;
+    StreamBuffer* sb = streams_.find(hdr.stream_id);
     bool inserted = false;
-    if (it == streams_.end()) {
+    if (!sb) {
+        if (role_ == Role::Server && (!(hdr.stream_id & 1u) || hdr.stream_id <= last_stream_id_)) {
+            send_goaway(ErrorCode::ProtocolError);
+            closed_ = true;
+            return;
+        }
         if (streams_.size() >= local_settings_.max_concurrent_streams) {
+            // Refuse only after advancing the connection's HPACK context.
+            if (!(hdr.flags & kFlagEndHeaders)) {
+                send_goaway(ErrorCode::EnhanceYourCalm);
+                closed_ = true;
+                return;
+            }
+            HeaderList discard;
+            std::string storage;
+            if (!hpack_dec_.decode(block, block_len, discard, storage)) {
+                send_goaway(ErrorCode::CompressionError);
+                closed_ = true;
+                return;
+            }
+            last_stream_id_ = std::max(last_stream_id_, hdr.stream_id);
             std::uint8_t rst[13];
             if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::RefusedStream) == 13) {
                 append_out(rst, 13);
@@ -355,7 +418,11 @@ void Session::handle_headers(const FrameHeader& hdr, const std::uint8_t* payload
         streams_.emplace(hdr.stream_id, sb);
         inserted = true;
     } else {
-        sb = it->second;
+        if (sb->meta.state == StreamState::HalfClosedRemote) {
+            send_goaway(ErrorCode::ProtocolError);
+            closed_ = true;
+            return;
+        }
     }
 
     sb->meta.id = hdr.stream_id;
@@ -411,6 +478,37 @@ void Session::finish_headers(std::uint32_t stream_id, StreamBuffer* sb, bool end
         sb->req_started = true;
     }
 
+    if (role_ == Role::Server) {
+        bool regular = false;
+        unsigned seen = 0;
+        bool valid = true;
+        for (const auto& field : decoded) {
+            const auto name = field.name;
+            if (!name.starts_with(':')) {
+                regular = true;
+                if (name == "content-length" && !first_headers) valid = false;
+                if (name == "connection" || name == "upgrade" || name == "keep-alive" ||
+                    name == "proxy-connection" || name == "transfer-encoding" ||
+                    (name == "te" && field.value != "trailers")) valid = false;
+                continue;
+            }
+            const unsigned bit = name == ":method" ? 1 : name == ":scheme" ? 2 :
+                                 name == ":path" ? 4 : name == ":authority" ? 8 : 0;
+            if (!bit || regular || !first_headers || (seen & bit) || field.value.empty()) valid = false;
+            seen |= bit;
+        }
+        if (first_headers) {
+            bool connect = false;
+            for (const auto& f : decoded) if (f.name == ":method") connect = f.value == "CONNECT";
+            valid &= connect ? seen == 9 : (seen & 7) == 7;
+        }
+        if (!valid) {
+            std::uint8_t rst[13];
+            append_out(rst, write_rst_stream(rst, sizeof(rst), stream_id, ErrorCode::ProtocolError));
+            erase_stream(stream_id);
+            return;
+        }
+    }
     for (const auto& h : decoded) {
         if (!first_headers && h.name.starts_with(':')) {
             send_goaway(ErrorCode::ProtocolError);
@@ -451,30 +549,52 @@ void Session::finish_headers(std::uint32_t stream_id, StreamBuffer* sb, bool end
 
 void Session::dispatch_request(std::uint32_t stream_id, StreamBuffer* sb) noexcept {
     Response resp;
+    bool has_length = false;
+    for (const auto& field : sb->req.headers) {
+        if (field.name != "content-length") continue;
+        const auto value = field.value;
+        std::size_t length = 0;
+        const auto [p, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
+        if (has_length || ec != std::errc{} || p != value.data() + value.size() || length != sb->body.size()) {
+            std::uint8_t rst[13];
+            append_out(rst, write_rst_stream(rst, sizeof(rst), stream_id, ErrorCode::ProtocolError));
+            erase_stream(stream_id);
+            return;
+        }
+        has_length = true;
+    }
     sb->req.body = sb->body;
+    sb->req.content_length = sb->body.size();
     on_request_(stream_id, sb->req, resp);
     // send_response copies queued DATA before this frame returns.
     char small_body[512];
     if (resp.body_writer) resp.materialize_writer(small_body, sizeof(small_body));
     const bool head_only = sb->req.method == HttpMethod::HEAD;
     const std::string_view full = resp.body();
-    (void)send_response(stream_id, resp.status_code, resp.content_type,
-                        head_only ? std::string_view{} : full,
-                        resp.extra_headers.data(), resp.extra_headers.size(),
-                        head_only ? std::optional<std::size_t>(full.size()) : std::nullopt,
-                        head_only);
-    auto it = streams_.find(stream_id);
-    if (it != streams_.end() && !it->second->has_pending) {
-        release_stream(it->second);
-        streams_.erase(it);
+    const auto before = out_size();
+    const bool sent = send_response(stream_id, resp.status_code, resp.content_type, full,
+                                    resp.extra_headers.data(), resp.extra_headers.size(),
+                                    (head_only || resp.status_code == 304)
+                                        ? resp.content_length_override : std::nullopt, head_only);
+    // Flow control may queue the body after HEADERS. Only replace a
+    // response that failed before writing anything to this stream.
+    if (!sent && before == out_size()) {
+        (void)send_response(stream_id, 500, "text/plain", "Internal Server Error",
+                            nullptr, 0, std::nullopt, head_only);
+    }
+    if (StreamBuffer* cur = streams_.find(stream_id); cur && !cur->has_pending) {
+        erase_stream(stream_id);
     }
 }
 
 void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) noexcept {
-    auto it = streams_.find(hdr.stream_id);
-    if (it == streams_.end()) return;
-
-    StreamBuffer* sb = it->second;
+    StreamBuffer* sb = streams_.find(hdr.stream_id);
+    if (!sb) return;
+    if (sb->meta.state == StreamState::HalfClosedRemote) {
+        send_goaway(ErrorCode::ProtocolError);
+        closed_ = true;
+        return;
+    }
     const std::uint8_t* data = payload;
     std::size_t dlen = hdr.length;
     if (hdr.flags & kFlagPadded) {
@@ -510,15 +630,6 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
     conn_recv_window_ -= static_cast<std::int32_t>(hdr.length);
     sb->meta.recv_window -= static_cast<std::int32_t>(hdr.length);
 
-    if (sb->body.size() > max_body_size_ || dlen > max_body_size_ - sb->body.size()) {
-        std::uint8_t rst[13];
-        if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::Cancel) == 13) {
-            append_out(rst, 13);
-        }
-        erase_stream(hdr.stream_id);
-        return;
-    }
-    sb->body.append(reinterpret_cast<const char*>(data), dlen);
 
     // Coalesced WINDOW_UPDATE: refill only once the window drops below half.
     auto refill = [this](std::int32_t& win, std::uint32_t sid, std::int64_t target) noexcept {
@@ -538,6 +649,17 @@ void Session::handle_data(const FrameHeader& hdr, const std::uint8_t* payload) n
     // Connection-level window is fixed at 65,535 initially, independently of
     // the SETTINGS_INITIAL_WINDOW_SIZE value applied to individual streams.
     refill(conn_recv_window_, 0, 65535);
+    if (dlen > kBufferedLimit - buffered_bytes_ ||
+        sb->body.size() > max_body_size_ || dlen > max_body_size_ - sb->body.size()) {
+        std::uint8_t rst[13];
+        if (write_rst_stream(rst, sizeof(rst), hdr.stream_id, ErrorCode::Cancel) == 13) {
+            append_out(rst, 13);
+        }
+        erase_stream(hdr.stream_id);
+        return;
+    }
+    buffered_bytes_ += dlen;
+    sb->body.append(reinterpret_cast<const char*>(data), dlen);
     refill(sb->meta.recv_window, hdr.stream_id,
            static_cast<std::int64_t>(local_settings_.initial_window_size));
 
@@ -590,9 +712,7 @@ void Session::handle_window_update(const FrameHeader& hdr, const std::uint8_t* p
         conn_send_window_ = static_cast<std::int32_t>(next);
         flush_pending();
     } else {
-        auto itr = streams_.find(hdr.stream_id);
-        if (itr != streams_.end()) {
-            StreamBuffer* sb = itr->second;
+        if (StreamBuffer* sb = streams_.find(hdr.stream_id)) {
             const std::int64_t next = static_cast<std::int64_t>(sb->meta.send_window) + inc;
             if (next > 0x7FFFFFFFLL) {
                 std::uint8_t rst[13];
@@ -641,14 +761,19 @@ void Session::append_headers_block(std::uint32_t stream_id, const std::uint8_t* 
 }
 
 void Session::flush_pending() noexcept {
-    for (auto it = streams_.begin(); it != streams_.end() && conn_send_window_ > 0;) {
-        auto cur = it++;
-        StreamBuffer* sb = cur->second;
-        if (sb->has_pending && flush_pending_stream(cur->first, sb) &&
+    const std::size_t n = streams_.slots.size();
+    if (n == 0 || streams_.count == 0) return;
+    const std::size_t start = flush_cursor_ % n;
+    for (std::size_t step = 0; step < n && conn_send_window_ > 0; ++step) {
+        const std::size_t idx = (start + step) % n;
+        auto& s = streams_.slots[idx];
+        if (s.id == StreamMap::kEmpty || s.id == StreamMap::kTombstone) continue;
+        StreamBuffer* sb = s.sb;
+        if (sb->has_pending && flush_pending_stream(s.id, sb) &&
             sb->meta.state == StreamState::HalfClosedRemote) {
-            streams_.erase(cur);
-            release_stream(sb);
+            erase_stream(s.id);
         }
+        flush_cursor_ = (idx + 1) % n;
     }
 }
 
@@ -677,6 +802,12 @@ bool Session::send_body(std::uint32_t id, StreamBuffer* sb, std::string_view bod
     const auto sent = emit_data(id, sb ? sb->meta.send_window : initial, body);
     if (sent == body.size()) return true;
     if (sb) {
+        if (body.size() - sent > kBufferedLimit - buffered_bytes_) {
+            send_goaway(ErrorCode::EnhanceYourCalm);
+            closed_ = true;
+            return false;
+        }
+        buffered_bytes_ += body.size() - sent;
         sb->pending_body.assign(body.substr(sent));
         sb->pending_off = 0;
         sb->has_pending = true;
@@ -689,6 +820,7 @@ bool Session::flush_pending_stream(std::uint32_t id, StreamBuffer* sb) noexcept 
     sb->pending_off += emit_data(id, sb->meta.send_window, rest);
     if (sb->pending_off < sb->pending_body.size()) return false;
     sb->has_pending = false;
+    buffered_bytes_ -= sb->pending_body.size();
     sb->pending_body.clear();
     sb->pending_off = 0;
     return true;
@@ -700,9 +832,20 @@ bool Session::send_response(std::uint32_t stream_id, int status_code,
                             std::optional<std::size_t> content_length_override,
                             bool head_only) noexcept {
     if (closed_ || stream_id == 0 || stream_id > 0x7FFFFFFFu || (extra_count && !extra)) return false;
+    const bool known_ct = content_type.data() == Response::kCtTextPlain ||
+                          content_type.data() == Response::kCtAppJson ||
+                          content_type.data() == Response::kCtTextHtml;
+    if (status_code < 200 || status_code > 599 ||
+        (!known_ct && !Http1Parser::valid_response_field({"content-type", content_type}))) return false;
     char status_str[12];
-    const auto [sp, sec] = std::to_chars(status_str, status_str + sizeof(status_str), status_code);
-    (void)sec;
+    std::string_view status_sv;
+    if (CHTTP_LIKELY(status_code == 200)) {
+        status_sv = "200";
+    } else {
+        const auto [sp, sec] = std::to_chars(status_str, status_str + sizeof(status_str), status_code);
+        (void)sec;
+        status_sv = {status_str, static_cast<std::size_t>(sp - status_str)};
+    }
     const std::size_t clen = content_length_override.value_or(body.size());
     char len_str[24];
     const auto [lp, lec] = std::to_chars(len_str, len_str + sizeof(len_str), clen);
@@ -710,26 +853,36 @@ bool Session::send_response(std::uint32_t stream_id, int status_code,
 
     if (hpack_scratch_.size() < 8192) hpack_scratch_.resize(8192);
     Header hdrs[3] = {
-        {":status", {status_str, static_cast<std::size_t>(sp - status_str)}},
+        {":status", status_sv},
         {"content-type", content_type},
         {"content-length", {len_str, static_cast<std::size_t>(lp - len_str)}}
     };
-    std::size_t hlen = hpack_enc_.encode(hdrs, 3, hpack_scratch_.data(), hpack_scratch_.size());
+    const bool no_content = status_code == 204 || status_code == 304;
+    const auto count = no_content && !(status_code == 304 && content_length_override) ? 2 : 3;
+    std::size_t hlen = hpack_enc_.encode(hdrs, count, hpack_scratch_.data(), hpack_scratch_.size());
     if (hlen == 0) return false;
-    if (extra != nullptr && extra_count > 0) {
-        const std::size_t en = hpack_enc_.encode(extra, extra_count,
-                                                 hpack_scratch_.data() + hlen,
-                                                 hpack_scratch_.size() - hlen);
-        if (en == 0) return false;
-        hlen += en;
+    std::string lower;
+    for (std::size_t i = 0; i < extra_count; ++i) {
+        Header field = extra[i];
+        if (!Http1Parser::valid_response_field(field)) return false;
+        if (std::any_of(field.name.begin(), field.name.end(), [](char c) { return c >= 'A' && c <= 'Z'; })) {
+            lower.assign(field.name);
+            simd::to_lower_inplace(lower.data(), lower.size());
+            field.name = lower;
+        }
+        if (field.name == "connection" || field.name == "keep-alive" ||
+            field.name == "proxy-connection" || field.name == "upgrade" || field.name == "te") return false;
+        const auto n = hpack_enc_.encode(&field, 1, hpack_scratch_.data() + hlen,
+                                          hpack_scratch_.size() - hlen);
+        if (!n) return false;
+        hlen += n;
     }
 
-    const bool no_body = body.empty() || head_only;
+    const bool no_body = no_content || body.empty() || head_only;
     append_headers_block(stream_id, hpack_scratch_.data(), hlen, no_body);
     if (no_body) return true;
 
-    auto it = streams_.find(stream_id);
-    return send_body(stream_id, it != streams_.end() ? it->second : nullptr, body);
+    return send_body(stream_id, streams_.find(stream_id), body);
 }
 
 std::uint32_t Session::send_request(HttpMethod method, std::string_view authority,

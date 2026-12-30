@@ -23,7 +23,7 @@ int main() {
 #endif
 
     ServerConfig cfg;
-    cfg.host = "127.0.0.1";
+    cfg.host = std::getenv("BIND_ALL") ? "0.0.0.0" : "127.0.0.1";
     cfg.port = 8080;
     cfg.threads = std::thread::hardware_concurrency();
     if (cfg.threads == 0) cfg.threads = 1;
@@ -35,6 +35,7 @@ int main() {
     // Opt in to the Server and Date headers required by TechEmpower.
     cfg.send_date_header = std::getenv("HTTP_HEADERS") != nullptr;
 
+    if (std::getenv("BIND_ALL")) cfg.max_conns = 16384;
     if (const char* p = std::getenv("PORT")) {
         cfg.port = static_cast<std::uint16_t>(std::atoi(p));
     }
@@ -64,13 +65,30 @@ int main() {
         cfg.pin_threads = (std::atoi(pt) != 0);
     }
 
+    // Older versions use the middleware fallback for identical wire headers.
+    const bool native_header = [](auto& options) {
+        if constexpr (requires { options.send_server_header; }) {
+            options.send_server_header = options.send_date_header;
+            return true;
+        }
+        return false;
+    }(cfg);
     HttpServer server(cfg);
 
-    if (cfg.send_date_header) {
+    if (cfg.send_date_header && !native_header) {
         server.router().use([](const HttpRequest&, Response& res) {
             res.extra_headers.push_back({"Server", "Chttp"});
             return true;
         });
+    }
+    // Optional route distribution with equal-length keys, common prefix
+    // and common suffix. Keep the normal arena configuration unchanged.
+    if (std::getenv("ROUTE_SET")) {
+        for (int i = 1000; i < 1512; ++i) {
+            auto id = std::to_string(i);
+            server.router().get("/api/v1/" + id + "/summary",
+                [id](const HttpRequest&, Response& res) { res.text(id); });
+        }
     }
     server.router().get("/plaintext", [](const HttpRequest&, Response& res) {
         res.text("Hello, World!");
@@ -80,8 +98,9 @@ int main() {
         res.json_write([](void*, char* dst, std::size_t cap, std::size_t& out_len) noexcept {
             json::JsonWriter w(dst, cap);
             w.begin_object();
-            w.key_raw("message");
-            w.val_string_raw("Hello, World!");
+            struct Message { std::string_view message; };
+            const Message payload{"Hello, World!"};
+            w.kv("message", payload.message);
             w.end_object();
             out_len = w.overflow() ? cap + 1 : w.size();
         });

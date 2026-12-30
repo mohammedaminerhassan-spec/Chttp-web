@@ -190,6 +190,10 @@ jobs:
             wait "${pid}" 2>/dev/null || true
             wait "${mon}" 2>/dev/null || true
 
+            if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$pt" "$pp" "$js" "$jp"; then
+              echo "::error::Invalid wrk measurements"
+              exit 1
+            fi
             local pt_rps pt_lat pt_p99 pp_rps js_rps js_p99 jp_rps peak_kb idle_mb peak_mb
             pt_rps="$(awk '/Requests\/sec:/ {print $2}' "${pt}" | tail -n1)"
             pt_lat="$(awk '/Latency / {print $2}' "${pt}" | head -n1)"

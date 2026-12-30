@@ -1,0 +1,54 @@
+name: TechEmpower adapter checks
+on:
+  push:
+    branches: [perf/measure-http, perf/http-comparison]
+    paths: ['benchmarks/techempower/**', '.github/workflows/techempower.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build pinned adapter in an isolated context
+        working-directory: benchmarks/techempower/chttp
+        run: docker build -t chttp-tfb -f chttp.dockerfile .
+      - name: Check HTTP fields, payloads and pipelining
+        working-directory: benchmarks/techempower/chttp
+        run: |
+          set -euo pipefail
+          docker run --rm -d -p 127.0.0.1:18181:8080 --name chttp-test chttp-tfb
+          trap 'docker stop chttp-test' EXIT
+          curl --retry 8 --retry-connrefused -fsS http://127.0.0.1:18181/plaintext
+          python3 - <<'PY'
+          import json, socket, time
+          from email.utils import parsedate_to_datetime
+          conf = json.load(open("benchmark_config.json"))["tests"][0]["default"]
+          assert conf["port"] == 8080
+          paths = [conf["plaintext_url"], conf["json_url"]] * 8
+          with socket.create_connection(("127.0.0.1", 18181), timeout=5) as s:
+              with s.makefile("rb") as f:
+                  for round_no in range(2):
+                      s.sendall(b"".join(f"GET {p} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode() for p in paths))
+                      for p in paths:
+                          assert f.readline().startswith(b"HTTP/1.1 200 ")
+                          headers = {}
+                          while (line := f.readline()) != b"\r\n":
+                              name, value = line.decode().split(":", 1)
+                              headers[name.lower()] = value.strip()
+                          assert headers["server"] and "content-encoding" not in headers
+                          stamp = parsedate_to_datetime(headers["date"]).timestamp()
+                          assert abs(stamp - time.time()) < 4
+                          if round_no: assert stamp > first
+                          else: first = stamp
+                          body = f.read(int(headers["content-length"]))
+                          if p == "/plaintext":
+                              assert headers["content-type"].split(";")[0] == "text/plain"
+                              assert body == b"Hello, World!"
+                          else:
+                              assert headers["content-type"].split(";")[0] == "application/json"
+                              assert json.loads(body) == {"message": "Hello, World!"}
+                      if not round_no: time.sleep(2.1)
+          PY

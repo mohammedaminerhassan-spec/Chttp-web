@@ -298,7 +298,7 @@ std::size_t write_settings_frame(std::uint8_t* dst, std::size_t cap, const Setti
     }
     if (s.enable_push > 1 || s.initial_window_size > 0x7FFFFFFFu ||
         s.max_frame_size < 16384u || s.max_frame_size > 0xFFFFFFu) return 0;
-    constexpr std::size_t kPayload = 5 * 6;
+    constexpr std::size_t kPayload = 6 * 6;
     if (cap < 9 + kPayload) return 0;
     write_frame_header(dst, {static_cast<std::uint32_t>(kPayload), FrameType::Settings, kFlagNone, 0});
     std::uint8_t* p = dst + 9;
@@ -312,6 +312,7 @@ std::size_t write_settings_frame(std::uint8_t* dst, std::size_t cap, const Setti
     put(0x3, s.max_concurrent_streams);
     put(0x4, s.initial_window_size);
     put(0x5, s.max_frame_size);
+    put(0x6, s.max_header_list_size);
     return 9 + kPayload;
 }
 

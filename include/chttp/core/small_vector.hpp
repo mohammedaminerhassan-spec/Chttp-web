@@ -173,20 +173,24 @@ public:
     }
 
     CHTTP_FORCE_INLINE void push_back(const T& v) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
-        ::new (static_cast<void*>(data_ + size_)) T(v);
-        ++size_;
+        emplace_back(v);
     }
 
     CHTTP_FORCE_INLINE void push_back(T&& v) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
-        ::new (static_cast<void*>(data_ + size_)) T(std::move(v));
-        ++size_;
+        emplace_back(std::move(v));
     }
 
     template <typename... Args>
     CHTTP_FORCE_INLINE T& emplace_back(Args&&... args) noexcept {
-        if (CHTTP_UNLIKELY(size_ == cap_)) grow(next_capacity());
+        if (CHTTP_UNLIKELY(size_ == cap_)) {
+            // Arguments can refer to elements that relocation will destroy.
+            const auto cap = next_capacity();
+            T* next = allocate(cap);
+            T* tail = ::new (static_cast<void*>(next + size_)) T(std::forward<Args>(args)...);
+            relocate(next, cap);
+            ++size_;
+            return *tail;
+        }
         T* p = ::new (static_cast<void*>(data_ + size_)) T(std::forward<Args>(args)...);
         ++size_;
         return *p;
@@ -219,8 +223,10 @@ private:
     CHTTP_FORCE_INLINE const T* inline_ptr() const noexcept { return reinterpret_cast<const T*>(inline_storage_); }
 
     CHTTP_NOINLINE void grow(std::size_t new_cap) noexcept {
-        if (new_cap > (std::numeric_limits<std::size_t>::max)() / sizeof(T)) std::terminate();
-        T* next = allocate(new_cap);
+        relocate(allocate(new_cap), new_cap);
+    }
+
+    CHTTP_NOINLINE void relocate(T* next, std::size_t new_cap) noexcept {
         if constexpr (std::is_trivially_copyable_v<T>) {
             if (size_ > 0) std::memcpy(next, data_, sizeof(T) * size_);
         } else {

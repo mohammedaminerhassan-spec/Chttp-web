@@ -207,8 +207,19 @@ bool HttpClient::send_bytes(Conn& c, const std::uint8_t* data, std::size_t len) 
 
 IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept {
     out_read = 0;
+    auto receive = [&](std::uint8_t* data, std::size_t size, std::size_t& n) {
+        if (c.read_deadline) {
+            const auto now = steady_now_ms();
+            if (now >= c.read_deadline) return IoResult::Error;
+            const auto remaining = static_cast<std::uint32_t>(c.read_deadline - now);
+            if (remaining != c.read_timeout && !c.sock.set_recv_timeout_ms(remaining))
+                return IoResult::Error;
+            c.read_timeout = remaining;
+        }
+        return c.sock.recv_some(data, size, n);
+    };
     if (!c.use_tls) {
-        return c.sock.recv_some(dst, cap, out_read);
+        return receive(dst, cap, out_read);
     }
 
     alignas(64) thread_local std::uint8_t enc_tmp[16384];
@@ -218,7 +229,7 @@ IoResult HttpClient::recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std
         if (st == TlsStatus::Closed) return IoResult::Eof;
         if (st == TlsStatus::WantRead) {
             std::size_t nr = 0;
-            IoResult r = c.sock.recv_some(enc_tmp, sizeof(enc_tmp), nr);
+            IoResult r = receive(enc_tmp, sizeof(enc_tmp), nr);
             if (r != IoResult::Ok) return r;
             if (c.tls->feed_encrypted(enc_tmp, nr) != nr) return IoResult::Error;
             continue;
@@ -350,6 +361,9 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
 
     if (!send_bytes(c, reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size())) return att;
 
+    c.read_deadline = timeout_ms_ ? steady_now_ms() + timeout_ms_ : 0;
+    constexpr std::size_t max_headers = 64 * 1024;
+    std::size_t header_budget = max_headers;
     c.recv_buf.clear();
     std::string decoded;
     std::uint8_t tmp[16384];
@@ -385,7 +399,12 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
             HttpResponseView view;
             std::size_t consumed = 0;
             const auto pr = Http1Parser::parse_response(c.recv_buf, view, consumed, true);
-            if (pr == ParseResult::Incomplete) break;
+            if (pr == ParseResult::Incomplete) {
+                if (c.recv_buf.size() > header_budget) return att;
+                break;
+            }
+            if (consumed > header_budget) return att;
+            header_budget -= consumed;
             if (pr == ParseResult::Error) return att;
             if (view.status_code < 200 && view.status_code != 101) {
                 c.recv_buf.erase(0, consumed);
@@ -412,6 +431,8 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
             }
         }
         if (!headers_done) continue;
+        if (c.recv_buf.size() - header_end_len > max_response_bytes_ ||
+            (has_cl && content_length > max_response_bytes_)) return att;
         if (has_cl) {
             const auto received = c.recv_buf.size() - header_end_len;
             if (received >= content_length) {
@@ -465,6 +486,11 @@ ClientResponse HttpClient::request(HttpMethod method,
                                    const Header* extra,
                                    std::size_t extra_count) noexcept {
     if (host.empty() || !port || (extra_count && !extra) || method == HttpMethod::UNKNOWN) return {};
+    if (!Http1Parser::valid_response_field({"Content-Type", content_type})) return {};
+    for (std::size_t i = 0; i < extra_count; ++i) {
+        if (!Http1Parser::valid_response_field(extra[i]) ||
+            simd::eq_icase(extra[i].name, "host")) return {};
+    }
     // Zero-copy fast path: only materialize owning strings if a redirect occurs.
     std::string owned_host, owned_path, owned_body, owned_ct;
     std::string_view cur_host = host;

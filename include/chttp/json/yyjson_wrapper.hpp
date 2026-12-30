@@ -110,8 +110,17 @@ public:
         return obj;
     }
 
-    CHTTP_FORCE_INLINE void add_str(yyjson_mut_val* obj, const char* k, const char* v) noexcept {
-        yyjson_mut_obj_add_str(doc_, obj, k, v);
+    // Copy keys and values that may change before serialization.
+    bool add_str_copy(yyjson_mut_val* obj, const char* k, const char* v) noexcept {
+        if (!doc_ || !obj || !k || !v) return false;
+        auto* key = yyjson_mut_strcpy(doc_, k);
+        auto* value = yyjson_mut_strcpy(doc_, v);
+        return key && value && yyjson_mut_obj_add(obj, key, value);
+    }
+
+    // These helpers borrow keys and string values until write() completes.
+    CHTTP_FORCE_INLINE bool add_str(yyjson_mut_val* obj, const char* k, const char* v) noexcept {
+        return yyjson_mut_obj_add_str(doc_, obj, k, v);
     }
     CHTTP_FORCE_INLINE void add_int(yyjson_mut_val* obj, const char* k, std::int64_t v) noexcept {
         yyjson_mut_obj_add_sint(doc_, obj, k, v);

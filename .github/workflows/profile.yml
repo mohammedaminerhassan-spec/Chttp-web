@@ -96,7 +96,11 @@ jobs:
             strace -f -c -o "${OUT}/strace_${tag}.txt" -p "${pid}" >/dev/null 2>&1 &
             local spid=$!
             sleep 0.2
-            wrk -t2 -c"${CONNS}" -d2s "${url}" >/dev/null 2>&1 || true
+            if [[ "${pipe}" == 16 ]]; then
+              wrk -t2 -c"${CONNS}" -d2s -s benchmarks/arena/pipeline.lua "${url}" -- "${path}" >/dev/null
+            else
+              wrk -t2 -c"${CONNS}" -d2s "${url}" >/dev/null
+            fi
             kill -INT "${spid}" 2>/dev/null || true
             wait "${spid}" 2>/dev/null || true
 

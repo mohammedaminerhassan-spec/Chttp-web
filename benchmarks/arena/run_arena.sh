@@ -79,6 +79,14 @@ run_one() {
     return
   fi
 
+  if [[ "$(curl --max-time 3 -fsS "http://127.0.0.1:${port}/plaintext")" != 'Hello, World!' ||
+        "$(curl --max-time 3 -fsS "http://127.0.0.1:${port}/json")" != '{"message":"Hello, World!"}' ]]; then
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+    echo "| ${name} | _invalid response_ | - | - | - | - | - |" >> "${SUMMARY_FILE}"
+    return
+  fi
+
   local idle_rss
   idle_rss="$(get_rss_kb "${pid}")"
 
@@ -131,6 +139,11 @@ run_one() {
   kill "${pid}" 2>/dev/null || true
   wait "${pid}" 2>/dev/null || true
   wait "${rss_monitor_pid}" 2>/dev/null || true
+  if grep -Eq 'Socket errors:|Non-2xx or 3xx' "${pt_file}" "${pp_file}" "${js_file}" ||
+     ! awk -v a="$pt_rps" -v b="$pp_rps" -v c="$js_rps" 'BEGIN {exit !(a+0>0 && b+0>0 && c+0>0)}'; then
+    echo "| ${name} | _invalid run_ | - | - | - | - | - |" >> "${SUMMARY_FILE}"
+    return
+  fi
   local peak_rss
   peak_rss="$(cat "${peak_file}" 2>/dev/null || echo "${pt_rss:-${idle_rss:-0}}")"
 

@@ -140,6 +140,12 @@ static void test_ring_and_spsc() {
     CHECK(reinterpret_cast<std::uintptr_t>(over_aligned.data()) % alignof(OverAlignedValue) == 0);
     CHECK(over_aligned[0].value == 11 && over_aligned[1].value == 22);
 
+    SmallVector<std::string, 1> strings;
+    strings.emplace_back("first");
+    strings.push_back(strings[0]); // inline -> heap
+    strings.emplace_back(strings[1]); // heap -> heap
+    CHECK(strings[0] == "first" && strings[1] == "first" && strings[2] == "first");
+
     SmallVector<char, 1> chars;
     chars.push_back('a');
     chars.push_back('b');
@@ -147,6 +153,15 @@ static void test_ring_and_spsc() {
 }
 
 static void test_http1_parser_and_builder() {
+    char no_content[256];
+    Http1Builder builder_no_content(no_content, sizeof(no_content));
+    for (const auto code : {100, 204, 304}) {
+        auto wire = builder_no_content.build_response(code, "text/plain", "example", true);
+        CHECK(wire.ends_with("\r\n\r\n"));
+        CHECK(wire.find("Content-Length:") == std::string_view::npos);
+        CHECK(wire.find("example") == std::string_view::npos);
+    }
+
     constexpr std::string_view raw_req =
         "POST /api/users?role=admin HTTP/1.1\r\n"
         "Host: localhost:8080\r\n"
@@ -382,12 +397,12 @@ static void test_http2_and_hpack() {
     h2::Settings settings;
     settings.max_concurrent_streams = 256;
     std::size_t sn = h2::write_settings_frame(buf, sizeof(buf), settings, false);
-    CHECK(sn == 39);
+    CHECK(sn == 45);
 
     h2::FrameHeader hdr;
     CHECK(h2::parse_frame_header(buf, sn, hdr));
     CHECK(hdr.type == h2::FrameType::Settings);
-    CHECK(hdr.length == 30);
+    CHECK(hdr.length == 36);
     CHECK(hdr.stream_id == 0);
 
     // Frame writers reject lengths that cannot fit in the 24-bit wire field,
@@ -709,6 +724,41 @@ static void test_h2_continuation_and_flow() {
     }
 }
 
+static void test_absolute_deadlines() {
+    ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_conns = 8;
+    cfg.idle_timeout_ms = 0;
+    cfg.header_timeout_ms = 90;
+    cfg.request_timeout_ms = 180;
+    HttpServer server(cfg);
+    CHECK(server.start_async());
+    for (std::string_view prefix : {"GET / HTTP/1.1\r\nHo",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\na",
+            "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na"}) {
+        auto sock = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 2000, false);
+        sock.set_recv_timeout_ms(2000);
+        std::size_t n = 0;
+        CHECK(sock.send_all_blocking(reinterpret_cast<const std::uint8_t*>(prefix.data()), prefix.size(), n));
+        std::uint8_t buf[512];
+        CHECK(sock.recv_some(buf, sizeof(buf), n) == IoResult::Ok);
+        CHECK(std::string_view(reinterpret_cast<char*>(buf), n).starts_with("HTTP/1.1 408"));
+    }
+    server.stop();
+    CHECK(server.start_async());
+    server.stop();
+    ServerConfig guard_cfg;
+    guard_cfg.port = 0;
+    guard_cfg.max_conns = 8;
+    HttpServer guarded(guard_cfg);
+    guarded.on_websocket("/ws", [](auto, auto, auto&, auto&) {});
+    guarded.set_websocket_guard([](const HttpRequest&) { return false; });
+    CHECK(guarded.start_async());
+    ws::WsClient denied(2000);
+    CHECK(!denied.connect("127.0.0.1", guarded.bound_port(), "/ws"));
+    guarded.stop();
+}
+
 static void test_split_request() {
     ServerConfig cfg;
     cfg.host = "127.0.0.1";
@@ -769,6 +819,11 @@ static void test_split_request() {
     raw.set_recv_timeout_ms(3000);
     CHECK(send_str("rld\r\n0\r\n\r\n"));
     CHECK(read_until("Hello World"));
+    CHECK(send_str("POST /chunks HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                   "Expect: 100-continue\r\n\r\n"));
+    CHECK(read_until("100 Continue\r\n\r\n"));
+    CHECK(send_str("2\r\nhi\r\n3\r\nabc\r\n0\r\n\r\n"));
+    CHECK(read_until("hiabc"));
     for (auto expected : {"1x-", "2x-"}) {
         CHECK(send_str("GET /count HTTP/1.1\r\nHost: x\r\n\r\n"));
         CHECK(read_until(expected));
@@ -978,6 +1033,20 @@ static void test_json() {
             }
         }
     }
+    std::size_t calls = 0;
+    Response retry_resp;
+    retry_resp.json_write([](void* ctx, char* dst, std::size_t cap, std::size_t& out) noexcept {
+        ++*static_cast<std::size_t*>(ctx);
+        out = 2;
+        if (cap >= out) {
+            dst[0] = '{';
+            dst[1] = '}';
+        }
+    }, &calls);
+    char scratch[1];
+    retry_resp.materialize_writer(scratch, sizeof(scratch));
+    CHECK(calls == 2 && retry_resp.body() == "{}" && !retry_resp.body_writer);
+    
     Response resp;
     resp.json_write([](void*, char*, std::size_t cap, std::size_t& out) noexcept {
         out = cap + 1;
@@ -1023,7 +1092,9 @@ static void test_json() {
     alignas(16) char opool[2048];
     json::YyJsonMutDoc mdoc(wpool, sizeof(wpool));
     auto* root = mdoc.create_obj();
-    mdoc.add_str(root, "engine", "yyjson");
+    char engine[] = "yyjson";
+    CHECK(mdoc.add_str_copy(root, "engine", engine));
+    engine[0] = 'x';
     mdoc.add_int(root, "rps", 1500000);
     mdoc.add_bool(root, "fast", true);
     std::size_t out_len = 0;
@@ -1103,6 +1174,10 @@ static void test_server_and_client_loopback() {
     CHECK(r3.ok && r3.status_code == 404);
 
     auto st = server.stats();
+    for (int i = 0; i < 100 && st.total_requests < 3; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        st = server.stats();
+    }
     CHECK(st.total_requests == 3);
     // Same body length, different header values and a transition to no header.
     for (auto value : {"a", "a", "b", "c", "c", "a"}) {
@@ -1240,6 +1315,14 @@ static void test_http_client_features() {
         });
         res.content_type = "application/problem+json";
     });
+    server.router().get("/write", [](const HttpRequest& req, Response& res) {
+        res.json_write([](void* ctx, char* dst, std::size_t cap, std::size_t& n) noexcept {
+            const auto value = static_cast<const HttpRequest*>(ctx)->query;
+            n = value.size();
+            if (cap >= n && n) std::memcpy(dst, value.data(), n);
+        }, const_cast<HttpRequest*>(&req));
+        if (req.query.starts_with('a')) res.extra_headers.push_back({"X-Key", "a"});
+    });
     server.router().get("/bigjson", [](const HttpRequest&, Response& res) {
         // 100 KB body via json_write: exceeds the cork buffer, must fall back
         // to materialized owned storage + generic builder (never 500/empty).
@@ -1296,6 +1379,16 @@ static void test_http_client_features() {
     // json_write overflow: 100 KB body must materialize and arrive intact.
     {
         HttpClient client(5000);
+        for (auto len : {9, 10, 99, 100, 1000, 10, 1, 0, 8}) {
+            for (auto fill : {'a', 'b', 'c'}) {
+                const std::string value(len, fill);
+                const auto reply = client.get(urlbase + "/write?" + value);
+                CHECK(reply.ok && reply.body == value);
+                CHECK((reply.raw_headers.find("X-Key: a") != std::string::npos) == value.starts_with('a'));
+            }
+        }
+        HttpClient limited(5000, true, false, 1);
+        CHECK(!limited.get(urlbase + "/custom").ok);
         auto custom = client.get(urlbase + "/custom");
         CHECK(custom.ok && custom.body == "{}");
         auto head = client.head(urlbase + "/custom");
@@ -1705,7 +1798,7 @@ static void test_http_header_size_one_read() {
 static void test_static_files_and_middleware() {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path base = fs::temp_directory_path(ec) / "chttp_static_test";
+    const fs::path base = fs::temp_directory_path(ec) / ("chttp_static_test_" + std::to_string(steady_now_ns()));
     CHECK(!ec);
     fs::remove_all(base, ec);
     fs::create_directories(base / "static" / "sub", ec);
@@ -1715,7 +1808,7 @@ static void test_static_files_and_middleware() {
     { std::ofstream out(base / "secret.txt", std::ios::binary); out << "TOP-SECRET"; }
 
     // Two independent static roots may contain the same relative path.
-    // Their per-thread mmap caches must never return the other root's file.
+    // Their per-thread snapshot caches must never return the other root's file.
     fs::create_directories(base / "root-a", ec);
     fs::create_directories(base / "root-b", ec);
     { std::ofstream out(base / "root-a" / "shared.txt", std::ios::binary); out << "from-root-a"; }
@@ -1734,11 +1827,33 @@ static void test_static_files_and_middleware() {
         cache_router.dispatch(entry, request, response);
         return std::string(response.body());
     };
+    if (fs::is_directory("/proc/self/fd")) {
+        const auto target = fs::canonical(base / "root-a" / "shared.txt", ec);
+        CHECK(!ec);
+        auto count_fds = [&]() {
+            std::size_t count = 0;
+            std::error_code iter_ec;
+            for (fs::directory_iterator it("/proc/self/fd", iter_ec), end;
+                !iter_ec && it != end; it.increment(iter_ec)) {
+                std::error_code link_ec;
+                if (fs::read_symlink(it->path(), link_ec) == target && !link_ec) ++count;
+            }
+            CHECK(!iter_ec);
+            return count;
+        };
+        const auto before = count_fds();
+        CHECK(read_static("/a/shared.txt") == "from-root-a");
+        CHECK(count_fds() == before);
+    }
     CHECK(read_static("/a/shared.txt") == "from-root-a");
     CHECK(read_static("/b/shared.txt") == "from-root-b");
     { std::ofstream out(base / "replacement"); out << "replacement"; }
     fs::rename(base / "replacement", base / "root-a" / "shared.txt");
     CHECK(read_static("/a/shared.txt") == "replacement");
+    { std::ofstream out(base / "root-a" / "shared.txt"); out << std::string(65537, 'a'); }
+    CHECK(read_static("/a/shared.txt") == std::string(65537, 'a'));
+    fs::resize_file(base / "root-a" / "shared.txt", 1);
+    CHECK(read_static("/a/shared.txt") == "a");
     fs::remove(base / "root-a" / "shared.txt");
     CHECK(read_static("/a/shared.txt") == "Not Found");
 
@@ -1799,6 +1914,66 @@ static void test_static_files_and_middleware() {
 
     server.stop();
     fs::remove_all(base, ec);
+}
+
+static void test_h2_response_metadata() {
+    using namespace h2;
+    Session server(Session::Role::Server, {}, 4);
+    Session client(Session::Role::Client);
+    client.start();
+    int hits = 0;
+    server.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
+        ++hits;
+        CHECK(req.content_length == req.body.size());
+        if (req.method == HttpMethod::HEAD) res.content_length_override = 11;
+        res.extra_headers.push_back({"X-Mw", "ok"});
+    });
+    auto exchange = [&](HttpMethod method, std::string_view body) {
+        CHECK(client.send_request(method, "localhost", "/", "https", body) != 0);
+        CHECK(server.feed(client.out_data(), client.out_size()));
+        client.consume_out(client.out_size());
+    };
+    exchange(HttpMethod::HEAD, {});
+    bool saw_headers = false;
+    while (server.out_size()) {
+        FrameHeader h;
+        if (!parse_frame_header(server.out_data(), server.out_size(), h) ||
+            server.out_size() < 9 + h.length) { CHECK(false); return; }
+        if (h.type == FrameType::Headers) {
+            saw_headers = true;
+            HpackCodec decoder;
+            HeaderList fields;
+            std::string scratch;
+            CHECK(decoder.decode(server.out_data() + 9, h.length, fields, scratch));
+            HttpResponseView response;
+            response.headers = fields;
+            CHECK(response.get_header("content-length") == "11");
+            CHECK(!fields.empty() && fields.back().name == "x-mw");
+            CHECK(h.flags & kFlagEndStream);
+        }
+        server.consume_out(9 + h.length);
+    }
+    CHECK(saw_headers);
+    exchange(HttpMethod::POST, "abcd");
+    exchange(HttpMethod::POST, "abcde");
+    CHECK(hits == 2);
+    server.consume_out(server.out_size());
+    std::string large(8500, 'z');
+    server.set_request_handler([&](std::uint32_t, const HttpRequest&, Response& res) {
+        res.extra_headers.push_back({"X-Big", large});
+    });
+    exchange(HttpMethod::GET, {});
+    FrameHeader first;
+    if (!parse_frame_header(server.out_data(), server.out_size(), first) ||
+        first.type != FrameType::Headers || server.out_size() < first.length + 9) {
+        CHECK(false);
+        return;
+    }
+    HpackCodec decoder;
+    HeaderList fields;
+    std::string scratch;
+    CHECK(decoder.decode(server.out_data() + 9, first.length, fields, scratch));
+    CHECK(!fields.empty() && fields[0].name == ":status" && fields[0].value == "500");
 }
 
 static void test_h2_session() {
@@ -2036,6 +2211,91 @@ static void test_ws_live_and_broadcast() {
     }
 }
 
+static void test_server_header_and_ws_cork() {
+    std::printf("[test_server_header_and_ws_cork]\n");
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.threads = 1;
+    cfg.send_server_header = true;
+    cfg.send_date_header = true;
+
+    HttpServer server(cfg);
+    server.router().get("/pt", [](const HttpRequest&, Response& res) {
+        res.text("Hello, World!");
+    });
+    server.router().get("/custom", [](const HttpRequest&, Response& res) {
+        res.extra_headers.push_back({"X-Custom", "1"});
+        res.text("ok");
+    });
+    server.on_websocket("/ws", [](ws::Opcode op, std::string_view payload,
+                                  std::string& reply, ws::Opcode& reply_op) {
+        reply_op = op;
+        reply = "e:";
+        reply.append(payload);
+    });
+
+    CHECK(server.bind() && server.start_async());
+    const std::uint16_t port = server.bound_port();
+
+    HttpClient client(3000);
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    auto r1 = client.get(base + "/pt");
+    CHECK(r1.ok && r1.status_code == 200 && r1.body == "Hello, World!");
+    CHECK(r1.get_header("Server") == "Chttp");
+
+    auto r2 = client.get(base + "/custom");
+    CHECK(r2.ok && r2.status_code == 200 && r2.body == "ok");
+    CHECK(r2.get_header("X-Custom") == "1");
+    CHECK(r2.get_header("Server").empty());
+
+    // Batched WebSocket frames in one send() should all echo back in order.
+    TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
+    CHECK(raw.valid());
+    static constexpr const char kHs[] =
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    std::size_t sent = 0;
+    CHECK(raw.send_all_blocking(reinterpret_cast<const std::uint8_t*>(kHs), sizeof(kHs) - 1, sent));
+    std::uint8_t rbuf[1024];
+    std::string hresp;
+    while (hresp.find("\r\n\r\n") == std::string::npos) {
+        std::size_t nr = 0;
+        CHECK(raw.recv_some(rbuf, sizeof(rbuf), nr) == IoResult::Ok);
+        hresp.append(reinterpret_cast<const char*>(rbuf), nr);
+    }
+    CHECK(hresp.rfind("HTTP/1.1 101", 0) == 0);
+
+    std::uint8_t batch[512];
+    std::size_t bpos = 0;
+    const std::uint8_t mkey[4] = {9, 8, 7, 6};
+    for (int i = 0; i < 4; ++i) {
+        std::string msg = "m" + std::to_string(i);
+        bpos += ws::encode_text(batch + bpos, sizeof(batch) - bpos, msg, true, mkey);
+    }
+    CHECK(raw.send_all_blocking(batch, bpos, sent));
+
+    std::string wire;
+    int got = 0;
+    for (int iter = 0; iter < 50 && got < 4; ++iter) {
+        ws::Frame f;
+        std::size_t cons = 0;
+        auto st = ws::decode_frame(reinterpret_cast<std::uint8_t*>(wire.data()), wire.size(), f, cons, false);
+        if (st == ws::DecodeStatus::Complete) {
+            CHECK(f.as_text() == ("e:m" + std::to_string(got)));
+            wire.erase(0, cons);
+            ++got;
+            continue;
+        }
+        std::size_t nr = 0;
+        if (raw.recv_some(rbuf, sizeof(rbuf), nr) != IoResult::Ok) break;
+        wire.append(reinterpret_cast<const char*>(rbuf), nr);
+    }
+    CHECK(got == 4);
+    server.stop();
+}
+
 int main() {
     std::printf("Chttp Test Suite\n");
     std::printf("  SIMD JSON impl : %s\n", json::Parser::active_implementation().c_str());
@@ -2053,7 +2313,9 @@ int main() {
     test_h2_upload_and_trailers();
     test_h2_limits_and_receive_windows();
     test_h2_session();
+    test_h2_response_metadata();
     test_h2_continuation_and_flow();
+    test_absolute_deadlines();
     test_split_request();
     test_simd_dispatch();
     test_websocket();
@@ -2067,6 +2329,7 @@ int main() {
     test_accept_after_pool_free();
     test_read_backpressure();
     test_static_files_and_middleware();
+    test_server_header_and_ws_cork();
 
     if (g_failures == 0) {
         std::printf("ALL TESTS PASSED!\n");

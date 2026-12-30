@@ -41,7 +41,7 @@ struct ServerConfig {
     std::uint64_t idle_timeout_ms = 30000;
     std::size_t   max_body_size   = 1024 * 1024;  // 1 MB DoS guard
     std::size_t   max_header_size = 16 * 1024;    // 16 KB Slowloris guard
-    std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB backpressure cap
+    std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB read-pause threshold, not a hard memory cap
     int           backlog         = 4096;
     bool          validate_ws_utf8 = true;
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
@@ -53,9 +53,11 @@ struct ServerConfig {
     int           busy_poll_us     = 0;              // Linux SO_BUSY_POLL budget per accepted conn (0 = off; epoll path only, needs CAP_NET_ADMIN)
     std::uint64_t header_timeout_ms = 10000;         // Slowloris guard: headers must complete within this (0 = off)
     std::uint64_t request_timeout_ms = 60000;        // Absolute deadline from first partial byte to complete request (0 = off)
-    std::size_t   max_total_partial_bytes = 64 * 1024 * 1024; // Per-worker global budget for split-request buffers
+    std::size_t max_total_partial_bytes = 64 * 1024 * 1024; // Per-worker cap on logical bytes in active partial buffers, not capacity
     int           sock_recv_buf    = 0;              // SO_RCVBUF on accepted sockets (0 = kernel default)
     int           sock_send_buf    = 0;              // SO_SNDBUF on accepted sockets (0 = kernel default)
+    bool          send_server_header = false; // Default Server field for HTTP/1 handlers without extras
+    std::size_t max_queued_bytes = 20u << 20; // hard limit per connection, separate from pause threshold
 };
 
 struct ServerStats {
@@ -90,6 +92,7 @@ public:
     HttpServer& operator=(const HttpServer&) = delete;
 
     Router& router() noexcept { return router_; }
+    void set_websocket_guard(std::function<bool(const HttpRequest&)> guard) { ws_guard_ = std::move(guard); }
     void on_websocket(std::string_view path, WsMessageHandler handler);
 
     // Configure PEM file paths before starting any workers. A failed
@@ -146,6 +149,7 @@ private:
         bool                   expect_continue_sent = false;
         bool                   in_conn_list   = false;
 
+        TimerWheel::TimerNode* request_timer = nullptr;
         TimerWheel::TimerNode* idle_timer     = nullptr;
         Http1Parser::ChunkCursor chunks;
         std::size_t            tx_offset      = 0;
@@ -188,7 +192,8 @@ private:
         std::size_t size_ = 0;
         RawBuf() noexcept = default;
         explicit RawBuf(std::size_t n, std::size_t slack = 0) noexcept
-            : data_(static_cast<T*>(aligned_alloc_bytes((n + slack) * sizeof(T), kCacheLineSize))), size_(n) {}
+            : data_(static_cast<T*>(n <= SIZE_MAX / sizeof(T) && slack <= SIZE_MAX / sizeof(T) - n
+                ? aligned_alloc_bytes((n + slack) * sizeof(T), kCacheLineSize) : nullptr)), size_(data_ ? n : 0) {}
         ~RawBuf() noexcept { aligned_free_bytes(data_); }
         RawBuf(const RawBuf&) = delete;
         RawBuf& operator=(const RawBuf&) = delete;
@@ -316,6 +321,7 @@ private:
             }
         }
 
+        std::atomic<int>                         listen_ready{0};
         std::thread                               thread;
         std::uint64_t                             now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
         bool                                      accept_deferred = false; // pool was full at last accept drain; retry when a slot frees
@@ -379,6 +385,7 @@ private:
             std::int64_t     date_sec      = -1;
             std::uint8_t     writer_digits = 2;  // cached digit count for zero-memmove json_write (2 covers 10..99 B)
             std::uint8_t     extra_name_len = 0;
+            bool             server_hdr     = false;
 
             // Only keep-alive suffixes with one previously validated field
             // qualify. Check the boundary as well as the exact bytes.
@@ -409,6 +416,9 @@ private:
 
     static void on_accept_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
     static void on_client_ev(chttp_socket_t fd, std::uint32_t events, void* ud) noexcept;
+    static void on_request_timeout(void*) noexcept;
+    void arm_request_timer(Connection*, bool headers_done) noexcept;
+    void cancel_request_timer(Connection*) noexcept;
     static void on_idle_timeout(void* ud) noexcept;
     static void on_ws_ping_timeout(void* ud) noexcept;
 
@@ -456,6 +466,7 @@ private:
 
     ServerConfig                         cfg_;
     Router                               router_;
+    std::function<bool(const HttpRequest&)> ws_guard_;
     WsMessageHandler                     ws_handler_;
     std::string                          ws_path_;
     TlsContext                           tls_ctx_;

@@ -2,7 +2,8 @@
 #include "chttp/http/http1_parser.hpp"
 
 #include <cstring>
-#include <random>
+#include <sys/random.h>
+#include <cerrno>
 #include <limits>
 
 namespace chttp::ws {
@@ -13,11 +14,7 @@ std::string make_random_ws_key() noexcept {
     static constexpr char kB64[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::uint8_t raw[16]{};
-    std::random_device rd;
-    for (int i = 0; i < 4; ++i) {
-        const std::uint32_t v = rd();
-        std::memcpy(raw + i * 4, &v, 4);
-    }
+    if (::getrandom(raw, sizeof(raw), 0) != sizeof(raw)) return {};
     std::string out;
     out.reserve(24);
     for (std::size_t i = 0; i < 16; i += 3) {
@@ -149,17 +146,15 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
 
     const std::string client_key = make_random_ws_key();
     const std::string expected_accept = compute_accept_key(client_key);
-    // Seed masking PRNG per connection (RFC 6455 §10.3).
-    {
-        std::random_device rd;
-        mask_seq_ = rd();
-        if (mask_seq_ == 0) mask_seq_ = 0x13579BDFu;
-    }
+    if (client_key.empty()) return false;
 
     std::string req;
     req.reserve(256);
     req.append("GET ").append(path.empty() ? std::string_view("/") : path).append(" HTTP/1.1\r\n");
-    req.append("Host: ").append(host);
+    req.append("Host: ");
+    if (host.find(':') != std::string_view::npos && !host.starts_with('['))
+        req.append("[").append(host).append("]");
+    else req.append(host);
     if (port != 80) {
         req.push_back(':');
         req.append(std::to_string(port));
@@ -229,12 +224,8 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
 
 bool WsClient::send_raw_frame(Opcode op, const void* data, std::size_t len) noexcept {
     if (!open_) return false;
-    // Fast xorshift32 mask key (RFC 6455 client masking)
-    mask_seq_ ^= mask_seq_ << 13;
-    mask_seq_ ^= mask_seq_ >> 17;
-    mask_seq_ ^= mask_seq_ << 5;
     std::uint8_t key[4];
-    std::memcpy(key, &mask_seq_, 4);
+    if (::getrandom(key, sizeof(key), 0) != sizeof(key)) return false;
 
     if (len > (std::numeric_limits<std::size_t>::max)() - 16 ||
         (len > 0 && data == nullptr)) return false;

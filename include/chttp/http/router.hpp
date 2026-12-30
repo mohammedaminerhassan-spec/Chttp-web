@@ -24,7 +24,9 @@ struct Response {
     inline static constexpr const char kCtTextHtml[]  = "text/html; charset=utf-8";
 
     // Zero-copy direct-to-send_buf writer callback (used by json_write).
-    // Set out_len to written byte count; leave out_len > cap on overflow.
+    // Set out_len to bytes written on success, or a value > cap on overflow.
+    // Write at most cap bytes. The callback may be called again with another buffer;
+    // it must be repeatable, and ctx must stay valid until serialization finishes.
     using BodyWriteFn = void (*)(void* ctx, char* dst, std::size_t cap, std::size_t& out_len) noexcept;
 
     int              status_code     = 200;
@@ -38,7 +40,7 @@ struct Response {
     HeaderList       extra_headers;
     // Explicit Content-Length instead of body.size() (e.g. HEAD responses
     // from serve_static: header carries the file size, body stays empty).
-    // HTTP/1.1 only; HTTP/2 framing derives length from the body itself.
+    // For HEAD and 304 this metadata also applies to HTTP/2.
     std::optional<std::size_t> content_length_override;
 
     CHTTP_FORCE_INLINE void reset() noexcept {
@@ -54,6 +56,8 @@ struct Response {
         if (CHTTP_UNLIKELY(content_length_override.has_value())) content_length_override.reset();
     }
 
+    // Borrowed text/json/html views must stay valid through serialization;
+    // they must not alias this Response's body_owned.
     CHTTP_FORCE_INLINE void text(std::string_view s, int code = 200) noexcept {
         status_code = code;
         content_type = kCtTextPlain;
@@ -311,6 +315,15 @@ private:
                     h = (h << 27) | (h >> 37);
                     h ^= rd64(p + i + 8) * 0x94d049bb133111ebULL;
                     i += 16;
+                }
+                // Include the 1..15 bytes left between the processed prefix
+                // and the final word. Overlap is safe even for a 17-byte key.
+                if (i < n - 8) {
+                    h ^= rd64(p + i) * 0x9e3779b97f4a7c15ULL;
+                    if (i + 8 < n - 8) {
+                        h = (h << 27) | (h >> 37);
+                        h ^= rd64(p + n - 16) * 0x94d049bb133111ebULL;
+                    }
                 }
             } else if (n >= 8) {
                 h ^= rd64(p) * 0xbf58476d1ce4e5b9ULL;
