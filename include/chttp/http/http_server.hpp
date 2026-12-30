@@ -325,15 +325,15 @@ private:
 #endif
 
         // Plain single-writer counters on the hot path (register/L1 plain
-        // increments, no atomic RMW); published to the atomics below every
-        // 64 polls for stats() readers.
+        // increments, no atomic RMW); published once per batch. Keep stats readers
+        // off the cache lines containing private counters and routes.
         std::uint64_t reqs_plain = 0;
         std::uint64_t bytes_in_plain = 0;
         std::uint64_t bytes_out_plain = 0;
         std::uint64_t ws_in_plain = 0;
         std::uint64_t ws_out_plain = 0;
 
-        std::atomic<std::uint64_t> total_requests{0};
+        alignas(kCacheLineSize) std::atomic<std::uint64_t> total_requests{0};
         std::atomic<std::uint64_t> total_bytes_in{0};
         std::atomic<std::uint64_t> total_bytes_out{0};
         std::atomic<std::uint64_t> active_conns{0};
@@ -350,7 +350,7 @@ private:
             bool               valid  = false;
         };
         RouteSlot route_cache[64];
-        RouteSlot last_route; // L0 1-entry cache: skips hash math on repeated/pipelined routes
+        alignas(kCacheLineSize) RouteSlot last_route; // L0 1-entry cache: skips hash math on repeated/pipelined routes
         // Reusable per-worker request/response scratch (avoids ~4.9 KB stack
         // construction/destruction on every recv() and keeps them hot in L1).
         // Exact key for req_scratch views into recv_buf at offset zero.

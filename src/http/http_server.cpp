@@ -338,7 +338,17 @@ void HttpServer::on_client_ev(chttp_socket_t, std::uint32_t events, void* ud) no
 void HttpServer::on_idle_timeout(void* ud) noexcept {
     auto* conn = static_cast<Connection*>(ud);
     conn->idle_timer = nullptr;
-    conn->worker->server->close_conn(conn);
+    auto* w = conn->worker;
+    auto* server = w->server;
+    const auto timeout = server->cfg_.idle_timeout_ms;
+    const auto elapsed = w->now_ms - conn->last_active_ms;
+    // Active sockets keep their original wheel node until it fires.
+    if (elapsed < timeout) {
+        conn->idle_timer = w->loop.timers().schedule(timeout - elapsed, &HttpServer::on_idle_timeout,
+                                                     conn, w->now_ms);
+        if (conn->idle_timer) return;
+    }
+    server->close_conn(conn);
 }
 
 void HttpServer::on_ws_ping_timeout(void* ud) noexcept {
@@ -792,7 +802,10 @@ bool HttpServer::write_raw_or_queue(Connection* conn, const void* data, std::siz
         }
         while (sent_total < len) {
             std::size_t nsent = 0;
-            IoResult r = conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
+            // After EAGAIN, queue immediately instead of repeating send.
+            IoResult r = (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                ? IoResult::WouldBlock
+                : conn->sock.send_some(ptr + sent_total, len - sent_total, nsent);
             if (r == IoResult::Ok) {
                 sent_total += nsent;
                 w->bytes_out_plain += nsent;
@@ -922,14 +935,7 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
             if (r == IoResult::Ok) {
                 w->bytes_in_plain += nread;
 
-                // Coalesce idle-timer updates to at most once per second (underflow-safe)
-                if (cfg_.idle_timeout_ms > 0 && w->now_ms >= conn->last_active_ms &&
-                    w->now_ms - conn->last_active_ms >= 1000) {
-                    conn->last_active_ms = w->now_ms;
-                    if (conn->idle_timer) w->loop.timers().cancel(conn->idle_timer);
-                    conn->idle_timer = w->loop.timers().schedule(
-                        cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, w->now_ms);
-                }
+                conn->last_active_ms = w->now_ms;
 
                 if (CHTTP_UNLIKELY(conn->tls != nullptr)) {
                     if (feed_tls(conn, w->recv_buf.data(), nread)) closed = true;
@@ -2165,7 +2171,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
             if (::io_uring_peek_cqe(&ring, &cqe) != 0) continue;
         } else {
             // Always flush queued sends/recvs before peeking or spinning.
-            ::io_uring_submit(&ring);
+            if (::io_uring_sq_ready(&ring)) ::io_uring_submit(&ring);
             int rc = ::io_uring_peek_cqe(&ring, &cqe);
             if (rc != 0) {
                 if (had_events && cfg_.epoll_spin_iters > 0) {
@@ -2185,7 +2191,10 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         }
 
         int data_cqes = 0;
-        while (cqe != nullptr) {
+        // Release the CQ head once per bounded batch, then submit any
+        // accumulated sends and receives before processing the next batch.
+        unsigned head, completed = 0;
+        io_uring_for_each_cqe(&ring, head, cqe) {
             void* ud = ::io_uring_cqe_get_data(cqe);
             const auto ud_val = reinterpret_cast<std::uintptr_t>(ud);
             const int res = cqe->res;
@@ -2308,13 +2317,7 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     maybe_release_deferred(w, conn);
                 } else if (res > 0) {
                     w->bytes_in_plain += static_cast<std::uint64_t>(res);
-                    if (cfg_.idle_timeout_ms > 0 && w->now_ms >= conn->last_active_ms &&
-                        w->now_ms - conn->last_active_ms >= 1000) {
-                        conn->last_active_ms = w->now_ms;
-                        if (conn->idle_timer) w->loop.timers().cancel(conn->idle_timer);
-                        conn->idle_timer = w->loop.timers().schedule(
-                            cfg_.idle_timeout_ms, &HttpServer::on_idle_timeout, conn, w->now_ms);
-                    }
+                    conn->last_active_ms = w->now_ms;
                     std::uint8_t* data = u.slices +
                         static_cast<std::size_t>(conn->uring_slice) * UringState::kSliceSize;
                     bool closing = false;
@@ -2372,10 +2375,9 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                     }
                 }
             }
-            ::io_uring_cqe_seen(&ring, cqe);
-            cqe = nullptr;
-            if (::io_uring_peek_cqe(&ring, &cqe) != 0) cqe = nullptr;
+            if (++completed == 128) break;
         }
+        ::io_uring_cq_advance(&ring, completed);
 
         had_events = data_cqes > 0;
         refresh_time(w);

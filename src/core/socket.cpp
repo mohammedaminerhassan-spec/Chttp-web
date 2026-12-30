@@ -253,11 +253,9 @@ TcpSocket TcpSocket::listen_tcp(std::string_view host, std::uint16_t port, int b
 
 TcpSocket TcpSocket::accept_one() noexcept {
     if (!valid()) return {};
-    sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
     int c;
     do {
-        c = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        c = ::accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
     } while (c < 0 && errno == EINTR);
     if (c < 0) return {};
     TcpSocket client(c);
