@@ -74,6 +74,28 @@ int main() {
         return false;
     }(cfg);
     HttpServer server(cfg);
+    if (std::getenv("API_WORKLOAD")) {
+        server.router().get("/large", [](const HttpRequest&, Response& res) {
+            res.json_write([](void*, char* dst, std::size_t cap, std::size_t& len) noexcept {
+                static const std::string payload(100000, 'a');
+                json::JsonWriter writer(dst, cap);
+                writer.begin_object();
+                writer.key_raw("data");
+                writer.val_string_raw(payload);
+                writer.end_object();
+                len = writer.overflow() ? cap + 1 : writer.size();
+            });
+        });
+        server.router().post("/api/:id", [](const HttpRequest& req, Response& res) {
+            auto doc = json::Parser::thread_local_instance().parse(req.body);
+            std::uint64_t id = 0;
+            if (doc["id"].get(id) != simdjson::SUCCESS || id != 123 || req.param("id") != "123") {
+                res.text("invalid payload", 400);
+                return;
+            }
+            res.json(req.body);
+        });
+    }
 
     if (cfg.send_date_header && !native_header) {
         server.router().use([](const HttpRequest&, Response& res) {

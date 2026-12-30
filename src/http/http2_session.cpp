@@ -77,6 +77,7 @@ Session::StreamBuffer* Session::acquire_stream() noexcept {
 
 void Session::release_stream(StreamBuffer* sb) noexcept {
     if (!sb) return;
+    if (sb->has_pending) --pending_streams_;
     buffered_bytes_ -= sb->body.size() + sb->pending_body.size();
     // acquire_stream resets all fields before reuse.
     // Retain a small pool (capacities stay warm); free beyond that so a
@@ -762,9 +763,9 @@ void Session::append_headers_block(std::uint32_t stream_id, const std::uint8_t* 
 
 void Session::flush_pending() noexcept {
     const std::size_t n = streams_.slots.size();
-    if (n == 0 || streams_.count == 0) return;
+    if (!pending_streams_) return;
     const std::size_t start = flush_cursor_ % n;
-    for (std::size_t step = 0; step < n && conn_send_window_ > 0; ++step) {
+    for (std::size_t step = 0; step < n && pending_streams_ && conn_send_window_ > 0; ++step) {
         const std::size_t idx = (start + step) % n;
         auto& s = streams_.slots[idx];
         if (s.id == StreamMap::kEmpty || s.id == StreamMap::kTombstone) continue;
@@ -810,6 +811,7 @@ bool Session::send_body(std::uint32_t id, StreamBuffer* sb, std::string_view bod
         buffered_bytes_ += body.size() - sent;
         sb->pending_body.assign(body.substr(sent));
         sb->pending_off = 0;
+        if (!sb->has_pending) ++pending_streams_;
         sb->has_pending = true;
     }
     return false;
@@ -820,6 +822,7 @@ bool Session::flush_pending_stream(std::uint32_t id, StreamBuffer* sb) noexcept 
     sb->pending_off += emit_data(id, sb->meta.send_window, rest);
     if (sb->pending_off < sb->pending_body.size()) return false;
     sb->has_pending = false;
+    --pending_streams_;
     buffered_bytes_ -= sb->pending_body.size();
     sb->pending_body.clear();
     sb->pending_off = 0;

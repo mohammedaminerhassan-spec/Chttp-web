@@ -1141,6 +1141,36 @@ void HttpServer::handle_client_io(Connection* conn, std::uint32_t events) noexce
     }
 }
 
+// Preserve validated fixed-length headers before partial_rx can move.
+// All views produced by parse_request_progress refer to this request.
+static void remember_headers(Http1Parser::IncrementalState& state, const HttpRequest& req,
+                             const char* start, std::size_t header_size) noexcept {
+    auto offset = [start](std::string_view field) {
+        return field.empty() ? 0u : static_cast<std::uint32_t>(field.data() - start);
+    };
+    state.line_done = state.headers_done = true;
+    state.stage = 2;
+    state.pos = header_size;
+    state.header_end = static_cast<std::uint32_t>(header_size);
+    state.method = req.method;
+    state.minor_version = req.minor_version;
+    state.keep_alive = req.keep_alive;
+    state.is_websocket = req.is_websocket;
+    state.content_length = req.content_length;
+    state.has_cl = true;
+    state.target_off = offset(req.target);
+    state.target_len = static_cast<std::uint32_t>(req.target.size());
+    state.path_off = offset(req.path);
+    state.path_len = static_cast<std::uint32_t>(req.path.size());
+    state.query_off = offset(req.query);
+    state.query_len = static_cast<std::uint32_t>(req.query.size());
+    for (const auto& h : req.headers) {
+        // Both containers have the same kMaxHeaders bound.
+        (void)state.headers.push({offset(h.name), static_cast<std::uint32_t>(h.name.size()),
+                                  offset(h.value), static_cast<std::uint32_t>(h.value.size())});
+    }
+}
+
 void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
     Worker* w = conn->worker;
     std::size_t offset = 0;
@@ -1259,20 +1289,13 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 conn->chunks = {};
                 conn->total_len_cached = 0;
             }
-            pr = Http1Parser::parse_request(view, req, consumed);
+            pr = Http1Parser::parse_request_progress(view, req, consumed);
         }
 
         if (pr == ParseResult::Incomplete) {
-            // Single header-end scan (reused for both cap enforcement and incremental cache).
-            const char* he = simd::find_header_end(view.data(), view.size());
-            const bool headers_complete = (he != nullptr);
-
-            // Enforce the header limit as soon as CRLFCRLF is present, even
-            // if the declared request body has not arrived yet. This prevents
-            // a slow body sender from pinning an oversized header buffer.
+            const bool headers_complete = consumed != 0;
             if (headers_complete) {
-                const std::size_t header_bytes = static_cast<std::size_t>(he - view.data()) + 4;
-                if (CHTTP_UNLIKELY(header_bytes > cfg_.max_header_size)) {
+                if (CHTTP_UNLIKELY(consumed > cfg_.max_header_size)) {
                     char err_buf[256];
                     Http1Builder b(err_buf, sizeof(err_buf));
                     auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
@@ -1323,6 +1346,15 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 conn->state = ConnState::Closing;
                 return;
             }
+            // Wait for the next input before parsing fragmented headers.
+            // For a split body, the validated offsets survive buffer growth.
+            if (!conn->inc && !req.chunked && consumed <= UINT32_MAX) {
+                conn->inc = w->acquire_inc_state();
+                if (conn->inc) {
+                    conn->inc->reset();
+                    if (headers_complete) remember_headers(*conn->inc, req, view.data(), consumed);
+                }
+            }
             if (!conn->partial_rx) {
                 if (over_budget(w->partial_bytes, view.size(), cfg_.max_total_partial_bytes)) {
                     flush_cork();
@@ -1345,25 +1377,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             }
             flush_cork();
             arm_request_timer(conn, headers_complete);
-            // Hand off to the resumable parser for subsequent chunks
-            // (chunked bodies use their own wire/decoded cursor).
-            if (conn->inc == nullptr && !req.chunked) {
-                conn->inc = w->acquire_inc_state();
-                if (conn->inc) {
-                    conn->inc->reset();
-                    std::size_t dummy_consumed = 0;
-                    (void)Http1Parser::parse_request_incremental(
-                        std::string_view(conn->partial_rx->data(), conn->partial_rx->size()),
-                        req, dummy_consumed, *conn->inc);
-                }
-            }
-            // Cache complete-headers state so body drip doesn't reparse from 0.
-            if (conn->inc == nullptr && headers_complete && !req.chunked && req.content_length > 0 && req.content_length <= max_body) {
-                const std::size_t hend = static_cast<std::size_t>(he - view.data()) + 4;
-                if (hend <= cfg_.max_header_size) {
-                    conn->total_len_cached = hend + req.content_length;
-                }
-            }
+            if (!conn->inc && headers_complete && req.content_length <= SIZE_MAX - consumed)
+                conn->total_len_cached = consumed + req.content_length;
             return;
         }
 
@@ -1704,7 +1719,10 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         const std::size_t body_cap = cork_cap - (cork_pos + hdr_reserve);
                         std::size_t blen = 0;
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
-                        if (CHTTP_LIKELY(blen <= body_cap)) {
+                        if (CHTTP_UNLIKELY(blen > body_cap)) {
+                            resp.retry_writer(body_cap, blen);
+                            full_body = body = resp.body();
+                        } else {
                             // Zero-temp fast path for the overwhelmingly common
                             // steady-state 2-digit Content-Length (10..99 B).
                             if (CHTTP_LIKELY(est_digits == 2 && blen >= 10 && blen < 100)) {
@@ -1728,13 +1746,8 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                                 const std::size_t final_len = tmpl.prefix_len + numlen + tmpl.suffix_len + blen;
                                 if (CHTTP_LIKELY(cork_pos + final_len <= cork_cap)) {
                                     if (CHTTP_UNLIKELY(numlen != est_digits)) {
-                                        if (numlen > est_digits) {
-                                            std::memmove(len_dst + numlen + tmpl.suffix_len, body_dst, blen);
-                                            std::memmove(len_dst + numlen, suf_dst, tmpl.suffix_len);
-                                        } else {
-                                            std::memmove(len_dst + numlen, suf_dst, tmpl.suffix_len);
-                                            std::memmove(len_dst + numlen + tmpl.suffix_len, body_dst, blen);
-                                        }
+                                        // The suffix and body move together.
+                                        std::memmove(len_dst + numlen, suf_dst, tmpl.suffix_len + blen);
                                         if (numlen >= 1 && numlen <= 20) {
                                             tmpl.writer_digits = static_cast<std::uint8_t>(numlen);
                                         }

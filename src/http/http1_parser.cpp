@@ -249,6 +249,13 @@ bool Http1Parser::valid_response_field(const Header& field) noexcept {
 // ============================================================================
 ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
                                        std::size_t& consumed) noexcept {
+    const auto result = parse_request_progress(buf, out, consumed);
+    if (result != ParseResult::Complete) consumed = 0;
+    return result;
+}
+
+ParseResult Http1Parser::parse_request_progress(std::string_view buf, HttpRequest& out,
+                                                std::size_t& consumed) noexcept {
     consumed = 0;
     out.reset();
     if (buf.empty()) return ParseResult::Incomplete;
@@ -486,6 +493,7 @@ ParseResult Http1Parser::parse_request(std::string_view buf, HttpRequest& out,
 
     if (CHTTP_UNLIKELY(out.content_length > 0)) {
         if (len - header_block_len < out.content_length) {
+            consumed = header_block_len;
             return ParseResult::Incomplete;
         }
         out.body = buf.substr(header_block_len, out.content_length);

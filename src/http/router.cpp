@@ -18,36 +18,50 @@ namespace chttp {
 
 void Response::materialize_writer(char* scratch, std::size_t capacity) noexcept {
     if (!body_writer) return;
-    constexpr std::size_t limit = 64u << 20;
-    auto writer = body_writer;
-    void* ctx = body_writer_ctx;
-    body_writer = nullptr;
-    body_writer_ctx = nullptr;
     std::size_t length = 0;
     if (scratch && capacity) {
-        writer(ctx, scratch, capacity, length);
+        body_writer(body_writer_ctx, scratch, capacity, length);
         if (length <= capacity) {
+            body_writer = nullptr;
+            body_writer_ctx = nullptr;
             body_view = {scratch, length};
             return;
         }
     }
+    retry_writer(scratch ? capacity : 0, length);
+}
+
+void Response::retry_writer(std::size_t attempted, std::size_t required) noexcept {
+    if (!body_writer) return;
+    constexpr std::size_t limit = 64u << 20;
+    auto writer = body_writer;
+    auto ctx = body_writer_ctx;
+    body_writer = nullptr;
+    body_writer_ctx = nullptr;
     std::size_t cap = 8192;
     for (;;) {
-        if (length > cap && length <= limit) cap = length;
+        if (attempted >= limit) {
+            reset();
+            text("Response too large", 500);
+            return;
+        }
+        // A capacity+1 sentinel gives a lower bound, not an exact size.
+        if (required > attempted + 1 && required <= limit) {
+            cap = required;
+        } else if (attempted) {
+            cap = attempted > limit / 2 ? limit : attempted * 2;
+        }
+        if (cap < 8192) cap = 8192;
+        std::size_t length = 0;
         body_owned.resize(cap);
-        length = 0;
         writer(ctx, body_owned.data(), cap, length);
         if (length <= cap) {
             body_owned.resize(length);
             body_view = body_owned;
             return;
         }
-        if (cap == limit) {
-            reset();
-            text("Response too large", 500);
-            return;
-        }
-        cap = cap > limit / 2 ? limit : cap * 2;
+        attempted = cap;
+        required = length;
     }
 }
 

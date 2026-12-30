@@ -236,6 +236,7 @@ private:
         }
     };
     StreamMap                                  streams_;
+    std::size_t                                pending_streams_ = 0;
     std::size_t                                flush_cursor_ = 0;
     std::vector<StreamBuffer*>                 stream_pool_;
     RequestHandler                             on_request_;

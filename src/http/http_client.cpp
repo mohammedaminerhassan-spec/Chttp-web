@@ -384,7 +384,8 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
         } else if (r == IoResult::Eof) {
             // EOF-delimited body (HTTP/1.0 or Connection: close without Content-Length).
             if (headers_done && !is_chunked && !has_cl) {
-                resp.body = c.recv_buf.substr(header_end_len);
+                c.recv_buf.erase(0, header_end_len);
+                resp.body = std::move(c.recv_buf);
                 resp.ok = true;
                 att.reusable = false;
             }
@@ -461,7 +462,15 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
             char* data = c.recv_buf.data() + header_end_len;
             const auto cr = Http1Parser::decode_chunked_inplace(data, size, size, chunks);
             if (cr == ParseResult::Complete) {
-                resp.body.assign(data, chunks.decoded);
+                // Transfer large decoded buffers to the caller. For tiny
+                // payloads keep the reusable receive capacity in the pool.
+                if (chunks.decoded >= 65536 && chunks.decoded >= c.recv_buf.capacity() / 4) {
+                    c.recv_buf.resize(header_end_len + chunks.decoded);
+                    c.recv_buf.erase(0, header_end_len);
+                    resp.body = std::move(c.recv_buf);
+                } else {
+                    resp.body.assign(data, chunks.decoded);
+                }
                 resp.ok = true;
                 att.reusable = resp_keep_alive && chunks.wire == size;
                 return att;

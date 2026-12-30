@@ -31,6 +31,11 @@ public:
     [[nodiscard]] static ParseResult parse_request(std::string_view buf, HttpRequest& out,
                                                    std::size_t& consumed) noexcept;
 
+    // Server variant: on Incomplete, progress is the validated header size
+    // when only the fixed-length body is missing, otherwise zero.
+    [[nodiscard]] static ParseResult parse_request_progress(std::string_view buf, HttpRequest& out,
+                                                            std::size_t& progress) noexcept;
+
     // Parse HTTP/1.x response headers + optional body. With head_only=true
     // (HEAD responses), completes right after the header block: Content-Length
     // describes a body that is never sent.

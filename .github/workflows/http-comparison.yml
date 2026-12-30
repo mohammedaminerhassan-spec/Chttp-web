@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: 'a266e6603a3b93d9c8acaedab96263d01d28890e'
+        default: 'bac9c67c026254f6f4dfcbe2006d5c91b719be33'
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || 'a266e6603a3b93d9c8acaedab96263d01d28890e' }}
+      BASELINE: ${{ inputs.baseline || 'bac9c67c026254f6f4dfcbe2006d5c91b719be33' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -69,6 +69,15 @@ jobs:
             local -a opts=()
             local kinds=(plain-32 plain pipeline json)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
+            if [[ "$mode" == api ]]; then
+              opts+=(API_WORKLOAD=1 HTTP_HEADERS=1)
+              kinds=(large post)
+              cat > "$RUNNER_TEMP/post.lua" <<'LUA'
+          wrk.method = "POST"
+          wrk.headers["Content-Type"] = "application/json"
+          wrk.body = '{"id":123,"data":"' .. string.rep("x", 2048) .. '"}'
+          LUA
+            fi
             if [[ "$mode" == routes ]]; then
               opts+=(ROUTE_SET=1)
               kinds=(routes routes-x16)
@@ -90,7 +99,21 @@ jobs:
               grep -qi '^Date: ' "$RUNNER_TEMP/json_headers"
               grep -qi '^Server: Chttp' "$RUNNER_TEMP/json_headers"
             fi
-            if [[ "$mode" == routes ]]; then
+            if [[ "$mode" == api ]]; then
+              python3 - <<'PY'
+          import http.client, json
+          c = http.client.HTTPConnection("127.0.0.1", 18200, timeout=5)
+          c.request("GET", "/large")
+          r = c.getresponse()
+          assert r.status == 200 and json.loads(r.read()) == {"data": "a" * 100000}
+          payload = json.dumps({"id": 123, "data": "x" * 2048}).encode()
+          c.request("POST", "/api/123", payload)
+          r = c.getresponse()
+          assert r.status == 200 and r.read() == payload
+          c.close()
+          PY
+              wrk -t2 -c16 -d1s "$url/large" >/dev/null
+            elif [[ "$mode" == routes ]]; then
               python3 - <<'PY'
           import http.client
           c = http.client.HTTPConnection('127.0.0.1', 18200, timeout=5)
@@ -112,6 +135,8 @@ jobs:
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
+              if [[ "$kind" == large ]]; then path=large; conns=16; fi
+              if [[ "$kind" == post ]]; then path=api/123; conns=64; args=(-s "$RUNNER_TEMP/post.lua"); fi
               if [[ "$mode" == routes ]]; then
                 args=(-s benchmarks/arena/routes.lua)
                 path=""
@@ -148,4 +173,5 @@ jobs:
           for version in base candidate candidate base; do
             run_trial "$version" 32 headers "$cpus"
             run_trial "$version" 32 headers "$reduced"
+            run_trial "$version" 32 api "$reduced"
           done

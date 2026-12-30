@@ -1046,6 +1046,18 @@ static void test_json() {
     char scratch[1];
     retry_resp.materialize_writer(scratch, sizeof(scratch));
     CHECK(calls == 2 && retry_resp.body() == "{}" && !retry_resp.body_writer);
+
+    // A capacity+1 report from a full send buffer should grow from the
+    // attempted capacity, even though the writer does not know the final size.
+    calls = 0;
+    std::string cork(65536, ' ');
+    retry_resp.json_write([](void* ctx, char* dst, std::size_t cap, std::size_t& out) noexcept {
+        ++*static_cast<std::size_t*>(ctx);
+        out = cap < 100000 ? cap + 1 : 100000;
+        if (out <= cap) std::memset(dst, '7', out);
+    }, &calls);
+    retry_resp.materialize_writer(cork.data(), cork.size());
+    CHECK(calls == 2 && retry_resp.body() == std::string(100000, '7'));
     
     Response resp;
     resp.json_write([](void*, char*, std::size_t cap, std::size_t& out) noexcept {
@@ -1404,6 +1416,17 @@ static void test_http_client_features() {
         auto h = client.head(urlbase + "/target");
         CHECK(h.ok && h.status_code == 200 && h.body.empty());
         CHECK(h.raw_headers.find("Content-Length: 9") != std::string::npos);
+    }
+    {
+        HttpRequest req;
+        std::size_t used = 0;
+        const std::string headers = "POST /echo307?q HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n";
+        CHECK(Http1Parser::parse_request_progress(headers + "ab", req, used) == ParseResult::Incomplete);
+        CHECK(used == headers.size());
+        CHECK(Http1Parser::parse_request(headers + "ab", req, used) == ParseResult::Incomplete);
+        CHECK(used == 0);
+        CHECK(Http1Parser::parse_request_progress("POST / HTTP/1.1\r\nHost: x", req, used) == ParseResult::Incomplete);
+        CHECK(used == 0);
     }
     // Expect: 100-continue — interim response arrives before the body is sent.
     {
