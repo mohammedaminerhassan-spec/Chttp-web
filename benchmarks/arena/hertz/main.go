@@ -32,12 +32,10 @@ func main() {
 		server.WithDisableDefaultDate(true),
 	)
 	h.GET("/plaintext", func(ctx context.Context, c *app.RequestContext) {
-		c.SetContentType("text/plain; charset=utf-8")
-		c.SetBody(plainBody)
+		c.Data(200, "text/plain; charset=utf-8", plainBody)
 	})
 	h.GET("/json", func(ctx context.Context, c *app.RequestContext) {
-		c.SetContentType("application/json")
-		c.SetBody(jsonBody)
+		c.Data(200, "application/json", jsonBody)
 	})
 	h.Spin()
 }
