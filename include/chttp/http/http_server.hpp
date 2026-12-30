@@ -223,10 +223,10 @@ private:
         bool                  initialized     = false;
         bool                  accept_pending  = false;
         bool                  timeout_pending = false;
-        static constexpr int  kSliceSize      = 8192;
-        static constexpr int  kSliceCount     = 1024;
-        static constexpr int  kTxSliceSize    = 8192;
-        static constexpr int  kTxSliceCount   = 1024;
+        static constexpr int  kSliceSize      = 4096;
+        static constexpr int  kSliceCount     = 512;
+        static constexpr int  kTxSliceSize    = 4096;
+        static constexpr int  kTxSliceCount   = 256;
         static constexpr std::uint16_t kBgid  = 1;
         struct io_uring_buf_ring* buf_ring    = nullptr;
         bool                  multishot_recv  = false;

@@ -40,7 +40,7 @@ jobs:
 
   arena:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -178,18 +178,32 @@ jobs:
             -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_ENABLE_URING=ON
           cmake --build benchmarks/arena/chttp/build_uring --parallel
 
-      - name: Build Seastar (C++20)
+      - name: Build Seastar (C++20 from source)
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
-          if apt-cache show libseastar-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends libseastar-dev
-            cmake -S benchmarks/arena/seastar -B benchmarks/arena/seastar/build \
-              -G Ninja -DCMAKE_BUILD_TYPE=Release
-            cmake --build benchmarks/arena/seastar/build --parallel
-          else
-            echo "::warning::libseastar-dev not available in apt; skipping Seastar to keep Arena within runner timeout"
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libboost-all-dev libhwloc-dev liblz4-dev libfmt-dev libc-ares-dev \
+            libgnutls28-dev libyaml-cpp-dev libsctp-dev libcrypto++-dev \
+            libprotobuf-dev protobuf-compiler ragel xfslibs-dev libnuma-dev \
+            systemtap-sdt-dev lksctp-tools python3
+          mkdir -p benchmarks/arena/deps
+          if [ ! -d benchmarks/arena/deps/seastar ]; then
+            git clone --depth 1 https://github.com/scylladb/seastar.git benchmarks/arena/deps/seastar
           fi
+          cmake -S benchmarks/arena/deps/seastar -B benchmarks/arena/deps/seastar/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSeastar_APPS=OFF -DSeastar_DEMOS=OFF -DSeastar_DOCS=OFF \
+            -DSeastar_TESTING=OFF -DSeastar_DPDK=OFF -DSeastar_IO_URING=ON \
+            -DSeastar_CXX_DIALECT=gnu++20
+          cmake --build benchmarks/arena/deps/seastar/build --parallel
+          sudo cmake --install benchmarks/arena/deps/seastar/build
+          sudo ldconfig
+          cmake -S benchmarks/arena/seastar -B benchmarks/arena/seastar/build \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build benchmarks/arena/seastar/build --parallel
 
       - name: Build uWebSockets (C++20 + uSockets, no TLS/QUIC)
         continue-on-error: true
@@ -231,11 +245,6 @@ jobs:
         run: |
           (cd benchmarks/arena/gnet && go mod tidy && go build -o bench_gnet .)
 
-      - name: Build evio (Go)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/evio && go mod tidy && go build -o bench_evio .)
-
       - name: Build raw-epoll (C)
         continue-on-error: true
         run: |
@@ -257,55 +266,6 @@ jobs:
           CFLAGS: "-include linux/openat2.h"
         run: |
           cargo build --release --manifest-path benchmarks/arena/glommio/Cargo.toml
-
-      - name: Build salvo (Rust)
-        continue-on-error: true
-        run: |
-          cargo build --release --manifest-path benchmarks/arena/salvo/Cargo.toml
-
-      - name: Build hertz (Go / ByteDance netpoll)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/hertz && go mod tidy && go build -o bench_hertz .)
-
-      - name: Build fiber (Go)
-        continue-on-error: true
-        run: |
-          (cd benchmarks/arena/fiber && go mod tidy && go build -o bench_fiber .)
-
-      - name: Build http.zig (Zig)
-        continue-on-error: true
-        run: |
-          mkdir -p benchmarks/arena/httpzig/zig-out/bin
-          git clone --depth 1 --branch zig-0.14 https://github.com/karlseguin/http.zig.git benchmarks/arena/deps/http.zig
-          cat > benchmarks/arena/httpzig/build.zig.zon <<'ZON'
-          .{
-              .name = .bench_httpzig,
-              .version = "0.1.0",
-              .fingerprint = 0xf3ed904128b75661,
-              .paths = .{ "build.zig", "build.zig.zon", "src" },
-              .dependencies = .{
-                  .httpz = .{ .path = "../deps/http.zig" },
-              },
-          }
-          ZON
-          cat > benchmarks/arena/httpzig/build.zig <<'ZIG'
-          const std = @import("std");
-          pub fn build(b: *std.Build) void {
-              const target = b.standardTargetOptions(.{});
-              const optimize = b.standardOptimizeOption(.{});
-              const httpz = b.dependency("httpz", .{ .target = target, .optimize = optimize });
-              const exe = b.addExecutable(.{
-                  .name = "bench_httpzig",
-                  .root_source_file = b.path("src/main.zig"),
-                  .target = target,
-                  .optimize = optimize,
-              });
-              exe.root_module.addImport("httpz", httpz.module("httpz"));
-              b.installArtifact(exe);
-          }
-          ZIG
-          (cd benchmarks/arena/httpzig && zig build -Doptimize=ReleaseFast)
 
       - name: Run Benchmark Arena
         env:
