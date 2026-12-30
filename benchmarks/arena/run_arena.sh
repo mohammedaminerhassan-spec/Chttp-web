@@ -13,7 +13,9 @@ mkdir -p "${SCRIPT_DIR}/results"
 
 # List of frameworks: "Display Name|binary_path|extra_env"
 FRAMEWORKS=(
-  "Chttp-web (C++20)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
+  "Chttp-web (epoll)|${SCRIPT_DIR}/chttp/build/bench_chttp|USE_IO_URING=0"
+  "Chttp-web (io_uring)|${SCRIPT_DIR}/chttp/build_uring/bench_chttp|USE_IO_URING=1"
+  "Seastar (C++20)|${SCRIPT_DIR}/seastar/build/bench_seastar|"
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
   "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
@@ -59,10 +61,14 @@ run_one() {
   fi
 
   echo "==> Benchmarking ${name} on 127.0.0.1:${port} (THREADS=${THREADS} ${extra_env})"
+  local extra_args=()
+  if [[ "${name}" == *"Seastar"* ]]; then
+    extra_args=("--smp=${THREADS}" "--memory=256M" "--default-log-level=error" "--overprovisioned")
+  fi
   if [[ -n "${extra_env}" ]]; then
-    env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" >/dev/null 2>&1 &
+    env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" "${extra_args[@]}" >/dev/null 2>&1 &
   else
-    PORT="${port}" THREADS="${THREADS}" "${bin}" >/dev/null 2>&1 &
+    PORT="${port}" THREADS="${THREADS}" "${bin}" "${extra_args[@]}" >/dev/null 2>&1 &
   fi
   local pid=$!
 

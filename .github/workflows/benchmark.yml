@@ -171,6 +171,26 @@ jobs:
           ./build_ci/chttp_tests
           ./build_ci/chttp_bench
 
+      - name: Build Chttp-web (io_uring multishot + buf_ring)
+        continue-on-error: true
+        run: |
+          CXX=clang++ CC=clang cmake -S benchmarks/arena/chttp -B benchmarks/arena/chttp/build_uring \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHTTP_ENABLE_URING=ON
+          cmake --build benchmarks/arena/chttp/build_uring --parallel
+
+      - name: Build Seastar (C++20)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          if apt-cache show libseastar-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends libseastar-dev
+            cmake -S benchmarks/arena/seastar -B benchmarks/arena/seastar/build \
+              -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build benchmarks/arena/seastar/build --parallel
+          else
+            echo "::warning::libseastar-dev not available in apt; skipping Seastar to keep Arena within runner timeout"
+          fi
+
       - name: Build uWebSockets (C++20 + uSockets, no TLS/QUIC)
         continue-on-error: true
         run: |
