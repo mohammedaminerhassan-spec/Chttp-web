@@ -37,7 +37,7 @@ struct ServerConfig {
     std::size_t   max_conns       = 16384;        // Fixed slab pool ceiling per worker
     std::size_t   recv_buf_size   = 65536;        // Shared per-worker recv buffer (64 KB)
     std::size_t   send_buf_size   = 65536;        // Shared per-worker cork/send buffer (64 KB)
-    std::size_t   arena_size      = kDefaultArenaSize; // Shared per-worker request arena
+    std::size_t   arena_size      = kDefaultArenaSize; // Retained for source compatibility, chunks decode in place
     std::uint64_t idle_timeout_ms = 30000;
     std::size_t   max_body_size   = 1024 * 1024;  // 1 MB DoS guard
     std::size_t   max_header_size = 16 * 1024;    // 16 KB Slowloris guard
@@ -75,7 +75,7 @@ using WsMessageHandler = std::function<void(ws::Opcode opcode, std::string_view 
 // ============================================================================
 // Ultra-Low-RAM Thread-Per-Core HttpServer (uWebSockets-style Architecture)
 // ----------------------------------------------------------------------------
-// - SHARED per-worker recv buffer + send cork buffer + request arena!
+// - SHARED per-worker recv buffer + send cork buffer
 // - ON-DEMAND pending send buffer (allocated ONLY on EAGAIN/WouldBlock).
 // - Idle WebSocket connection footprint drops from ~40 KB -> ~128 bytes!
 // - Zero std::atomic on the request hot path (plain per-worker counters).
@@ -115,6 +115,7 @@ public:
 private:
     enum class ConnState : std::uint8_t {
         TlsHandshake = 0,
+        TlsDrain,
         Http,
         Http2,
         WebSocket,
@@ -122,6 +123,13 @@ private:
     };
 
     struct Worker;
+    struct ServerTls : TlsSession {
+        using TlsSession::TlsSession;
+        // Preserve the exact length of a blocked SSL_write even if later
+        // pipelined replies are appended before the next input record.
+        std::string pending_plain;
+        std::size_t retry_len = 0;
+    };
 
     // Ultra-compact Connection struct (packed fields, allocated buffers only on demand!)
     struct Connection {
@@ -131,11 +139,11 @@ private:
         std::string*           partial_rx     = nullptr; // Allocated ONLY on split frame/req!
         std::string*           ws_frag        = nullptr; // Allocated ONLY on fragmented WS messages!
         TimerWheel::TimerNode* ws_ping_timer  = nullptr;
-        TlsSession*            tls            = nullptr; // Allocated ONLY when TLS is enabled!
+        ServerTls*             tls            = nullptr; // Allocated ONLY when TLS is enabled!
         h2::Session*           h2             = nullptr; // Allocated ONLY when ALPN == "h2"!
         std::uint64_t          last_active_ms = 0;
-        std::size_t            hdr_end_cached = 0; // incremental parse: header block end in partial_rx (0 = none)
-        std::size_t            total_len_cached = 0; // expected full request length when hdr_end_cached set
+        Http1Parser::ChunkCursor chunks;
+        std::size_t            total_len_cached = 0; // fixed-size request awaiting body
         TcpSocket              sock;
         std::size_t            tx_offset      = 0;
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
@@ -144,14 +152,12 @@ private:
 #endif
         ws::Opcode             ws_frag_opcode = ws::Opcode::Text;
         ConnState              state          = ConnState::Http;
-        bool                   keep_alive     = true;
         bool                   ws_awaiting_pong = false;
         bool                   read_paused    = false; // backpressure: pending_tx too large, stop reading/processing
         bool                   expect_continue_sent = false; // 100-continue already answered for current request
         // Incremental HTTP parser state (heap, pooled per worker; allocated
         // only while a request is split across recv chunks).
         Http1Parser::IncrementalState* inc = nullptr;
-        bool                   inc_active     = false; // mirrors inc != nullptr (kept in sync at every transition)
         std::uint64_t          loop_handle    = 0; // EventLoop registration handle (generation-checked)
         std::uint64_t          request_start_ms = 0; // first partial byte of current request (deadlines)
         Connection*            list_prev      = nullptr; // intrusive active-conn list (graceful drain)
@@ -254,7 +260,6 @@ private:
         ObjectPool<Connection, alignof(Connection)> conn_pool;
         RawBuf<std::uint8_t>                      recv_buf;
         RawBuf<char>                              send_buf;
-        Arena                                     arena;
         ws::BroadcastHub                          ws_hub;
         std::string                               ws_reply_scratch;
         // Reusable grow-only scratch for oversized responses (no malloc
@@ -310,7 +315,6 @@ private:
 
         std::thread                               thread;
         std::uint64_t                             now_ms       = 0; // Cached clock, refreshed every 64 polls / on timeout
-        std::uint32_t                             poll_tick    = 0;
         bool                                      accept_deferred = false; // pool was full at last accept drain; retry when a slot frees
         std::uint64_t                             last_date_ms = 0;
         std::int64_t                              date_sec_cached = -1; // DateCache sec, refreshed ~1/s (template sync)
@@ -349,6 +353,11 @@ private:
         RouteSlot last_route; // L0 1-entry cache: skips hash math on repeated/pipelined routes
         // Reusable per-worker request/response scratch (avoids ~4.9 KB stack
         // construction/destruction on every recv() and keeps them hot in L1).
+        // Exact key for req_scratch views into recv_buf at offset zero.
+        // Only a short, static GET with a single Host field qualifies.
+        char get_key[128];
+        std::size_t get_size = 0;
+        const RouteEntry* get_entry = nullptr;
         HttpRequest req_scratch;
         Response    resp_scratch;
 
@@ -374,8 +383,7 @@ private:
             , loop(cfg.max_conns + 16)
             , conn_pool(cfg.max_conns)
             , recv_buf(cfg.recv_buf_size, 64) // +64 B slack for zero-copy simdjson parse_padded()
-            , send_buf(cfg.send_buf_size)
-            , arena(cfg.arena_size) {
+            , send_buf(cfg.send_buf_size) {
             loop.set_spin_iters(cfg.epoll_spin_iters);
         }
 
@@ -391,10 +399,12 @@ private:
     static void on_ws_ping_timeout(void* ud) noexcept;
 
     void spawn_worker(Worker* w, bool own_listen_sock) noexcept;
+    void refresh_time(Worker* w) noexcept;
     void serve_worker(Worker* w) noexcept;
     void arm_idle_timer(Worker* w, Connection* conn) noexcept;
     Connection* setup_accepted(Worker* w, TcpSocket client, bool& pool_exhausted) noexcept;
     void process_read_data(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    bool resume_tls(Connection* conn) noexcept;
     bool feed_tls(Connection* conn, const std::uint8_t* data, std::size_t len) noexcept;
     void conn_want_write(Connection* conn) noexcept;
     [[nodiscard]] std::size_t queued_tx_bytes(const Connection* conn) const noexcept {

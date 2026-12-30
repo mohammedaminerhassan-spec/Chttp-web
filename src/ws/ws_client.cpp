@@ -284,12 +284,11 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
                     return false;
                 }
                 recv_off_ += consumed;
-                if (recv_off_ == recv_buf_.size()) {
-                    recv_buf_.clear();
-                    recv_off_ = 0;
-                } else if (recv_off_ > 4096 && recv_off_ * 2 >= recv_buf_.size()) {
-                    recv_buf_.erase(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(recv_off_));
-                    recv_off_ = 0;
+                // f.payload borrows recv_buf_. Only compact when the next
+                // read is needed, after this frame has been consumed.
+                if (f.payload_len > kMaxMessageSize) {
+                    close();
+                    return false;
                 }
                 if (f.opcode == Opcode::Close) {
                     close();
@@ -342,7 +341,14 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
             }
         }
 
-        if (recv_off_ > 0 && recv_buf_.size() > 8192) {
+        if (recv_buf_.size() - recv_off_ > kMaxMessageSize + 14) {
+            close();
+            return false;
+        }
+        if (recv_off_ == recv_buf_.size()) {
+            recv_buf_.clear();
+            recv_off_ = 0;
+        } else if (recv_off_ > 4096 && recv_off_ * 2 >= recv_buf_.size()) {
             recv_buf_.erase(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(recv_off_));
             recv_off_ = 0;
         }

@@ -299,6 +299,27 @@ private:
     CHTTP_FORCE_INLINE void write_escaped_string(std::string_view sv) noexcept {
         const char* data = sv.data();
         const std::size_t len = sv.size();
+#if defined(__SSE2__)
+        // Inspect both ends in one register. Overlap is intentional for
+        // 8..15 bytes. No load or store crosses the string or output span.
+        if (len >= 8 && len <= 16 && cap_ - pos_ >= len + 2) {
+            const auto a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data));
+            const auto b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data + len - 8));
+            const auto v = _mm_unpacklo_epi64(a, b);
+            const auto ctrl = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(31)), v);
+            const auto special = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                                               _mm_cmpeq_epi8(v, _mm_set1_epi8('\\')));
+            if (CHTTP_LIKELY(!_mm_movemask_epi8(_mm_or_si128(ctrl, special)))) {
+                char* out = dst_ + pos_;
+                out[0] = '"';
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 1), a);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(out + len - 7), b);
+                out[len + 1] = '"';
+                pos_ += len + 2;
+                return;
+            }
+        }
+#endif
         const std::size_t first_esc = simd::find_json_escape_needed(data, len);
         if (CHTTP_LIKELY(first_esc == len)) {
             write_quoted<false>(sv);

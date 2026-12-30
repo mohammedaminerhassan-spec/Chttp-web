@@ -115,6 +115,7 @@ TlsSession::TlsSession(const TlsContext& ctx, std::string_view sni_host) noexcep
     SSL_set_bio(ssl, rbio, wbio);
 
     if (ctx.role() == TlsRole::Server) {
+        SSL_set_mode(ssl, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         SSL_set_accept_state(ssl);
     } else {
         SSL_set_connect_state(ssl);

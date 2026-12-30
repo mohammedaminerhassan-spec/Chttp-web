@@ -31,7 +31,6 @@ int main() {
     cfg.max_conns = 512;       // 2048 total across 4 workers (8x CONNS=256)
     cfg.recv_buf_size = 65536; // 64 KB shared per worker (+5.4% pipelining, 0 extra RSS)
     cfg.send_buf_size = 65536; // 64 KB shared cork buffer per worker
-    cfg.arena_size = 4096;     // 4 KB lazy per-worker request arena
     cfg.pin_threads = false;   // Allow Linux scheduler to avoid wrk cores on shared 4-core host
     cfg.send_date_header = false; // Minimal wire like Cinatra's defaults (library default stays true)
 

@@ -73,16 +73,7 @@ Session::StreamBuffer* Session::acquire_stream() noexcept {
 
 void Session::release_stream(StreamBuffer* sb) noexcept {
     if (!sb) return;
-    sb->req.reset();
-    sb->scratch.clear();
-    sb->body.clear();
-    sb->hpack_frag.clear();
-    sb->hdr_store.clear();
-    sb->pending_body.clear();
-    sb->pending_off = 0;
-    sb->has_pending = false;
-    sb->headers_done = false;
-    sb->req_started = false;
+    // acquire_stream resets all fields before reuse.
     // Retain a small pool (capacities stay warm); free beyond that so a
     // burst of huge streams cannot pin memory for the session's lifetime.
     constexpr std::size_t kMaxRetainedBody = 64 * 1024;
@@ -462,6 +453,9 @@ void Session::dispatch_request(std::uint32_t stream_id, StreamBuffer* sb) noexce
     Response resp;
     sb->req.body = sb->body;
     on_request_(stream_id, sb->req, resp);
+    // send_response copies queued DATA before this frame returns.
+    char small_body[512];
+    if (resp.body_writer) resp.materialize_writer(small_body, sizeof(small_body));
     const bool head_only = sb->req.method == HttpMethod::HEAD;
     const std::string_view full = resp.body();
     (void)send_response(stream_id, resp.status_code, resp.content_type,

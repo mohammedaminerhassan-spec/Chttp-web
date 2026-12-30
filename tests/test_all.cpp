@@ -231,6 +231,21 @@ static void test_http1_parser_and_builder() {
     CHECK(Http1Parser::decode_chunked(chunked, dec, sizeof(dec), dlen, dcons) == ParseResult::Complete);
     CHECK(std::string_view(dec, dlen) == "Hello World");
     CHECK(dcons == chunked.size());
+    for (std::size_t step = 1; step <= chunked.size(); ++step) {
+        Http1Parser::ChunkCursor cursor;
+        std::string wire;
+        for (std::size_t i = 0; i < chunked.size(); i += step) {
+            wire.append(chunked.substr(i, step));
+            const auto result = Http1Parser::decode_chunked_inplace(wire.data(), wire.size(), 11, cursor);
+            CHECK(result == (wire.size() == chunked.size() ? ParseResult::Complete : ParseResult::Incomplete));
+        }
+        CHECK(cursor.wire == chunked.size() && wire.substr(0, cursor.decoded) == "Hello World");
+    }
+    std::string pipeline = std::string(chunked) + "GET /";
+    Http1Parser::ChunkCursor cursor;
+    CHECK(Http1Parser::decode_chunked_inplace(pipeline.data(), pipeline.size(), 11, cursor) == ParseResult::Complete);
+    CHECK(pipeline.substr(cursor.wire) == "GET /");
+    CHECK(Http1Parser::decode_chunked("1\rx", dec, sizeof(dec), dlen, dcons) == ParseResult::Error);
     constexpr std::string_view valid_trailer = "0\r\nX-Checksum: ok\r\n\r\n";
     CHECK(Http1Parser::decode_chunked(valid_trailer, dec, sizeof(dec), dlen, dcons) == ParseResult::Complete);
     constexpr std::string_view invalid_trailer = "0\r\nNot-A-Header\r\n\r\n";
@@ -674,6 +689,11 @@ static void test_split_request() {
     cfg.max_conns = 64;
     HttpServer server(cfg);
     server.router().get("/target", [](const HttpRequest&, Response& res) { res.text("ok-target"); });
+    server.router().post("/chunks", [](const HttpRequest& req, Response& res) { res.text(req.body); });
+    int hits = 0;
+    server.router().get("/count", [&](const HttpRequest& req, Response& res) {
+        res.text(std::to_string(++hits) + std::string(req.get_header("Host")) + "-" + std::string(req.query));
+    });
     CHECK(server.bind());
     CHECK(server.start_async());
     const std::uint16_t port = server.bound_port();
@@ -711,7 +731,27 @@ static void test_split_request() {
     // Same keep-alive connection: short request line with query string.
     CHECK(send_str("GET /target?a=1 HTTP/1.1\r\nHost: x\r\n\r\n"));
     CHECK(read_until("ok-target"));
+    CHECK(send_str("POST /chunks HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n Wo"));
+    raw.set_recv_timeout_ms(100);
+    {
+        std::uint8_t buf[64];
+        std::size_t got = 0;
+        CHECK(raw.recv_some(buf, sizeof(buf), got) == IoResult::WouldBlock);
+    }
+    raw.set_recv_timeout_ms(3000);
+    CHECK(send_str("rld\r\n0\r\n\r\n"));
+    CHECK(read_until("Hello World"));
+    for (auto expected : {"1x-", "2x-"}) {
+        CHECK(send_str("GET /count HTTP/1.1\r\nHost: x\r\n\r\n"));
+        CHECK(read_until(expected));
+    }
+    CHECK(send_str("GET /count HTTP/1.1\r\nHost: y\r\n\r\n"));
+    CHECK(read_until("3y-"));
+    CHECK(send_str("GET /count?q HTTP/1.1\r\nHost: y\r\n\r\n"));
+    CHECK(read_until("4y-q"));
+    server.request_stop();
     server.stop();
+    CHECK(hits == 4);
 }
 
 static void test_simd_dispatch() {
@@ -879,6 +919,24 @@ static void test_json() {
         w.begin_object(); w.key_raw("k"); w.val_string_raw("v"); w.end_object();
     });
     exact(R"("")", [](auto& w) { w.val_string(""); });
+
+    for (std::size_t len = 7; len <= 17; ++len) {
+        for (std::size_t pos = 0; pos < len; ++pos) {
+            for (char c : {'"', '\\', '\n', 'a'}) {
+                std::string input(len, 'x');
+                input[pos] = c;
+                std::string expected = "\"" + input + "\"";
+                if (c != 'a') expected.replace(1 + pos, 1, c == '\n' ? "\\n" : std::string("\\") + c);
+                exact(expected, [&](auto& w) { w.val_string(input); });
+            }
+        }
+    }
+    Response resp;
+    resp.json_write([](void*, char*, std::size_t cap, std::size_t& out) noexcept {
+        out = cap + 1;
+    });
+    resp.materialize_writer();
+    CHECK(resp.status_code == 500 && !resp.body().empty() && !resp.body_writer);
 
     char jbuf[512];
     json::JsonWriter w(jbuf, sizeof(jbuf));
@@ -1502,6 +1560,11 @@ static void test_static_files_and_middleware() {
     };
     CHECK(read_static("/a/shared.txt") == "from-root-a");
     CHECK(read_static("/b/shared.txt") == "from-root-b");
+    { std::ofstream out(base / "replacement"); out << "replacement"; }
+    fs::rename(base / "replacement", base / "root-a" / "shared.txt");
+    CHECK(read_static("/a/shared.txt") == "replacement");
+    fs::remove(base / "root-a" / "shared.txt");
+    CHECK(read_static("/a/shared.txt") == "Not Found");
 
     ServerConfig cfg;
     cfg.host = "127.0.0.1";
@@ -1571,7 +1634,11 @@ static void test_h2_session() {
     srv.set_request_handler([&](std::uint32_t, const HttpRequest& req, Response& res) {
         req_received = true;
         req_path = std::string(req.path);
-        res.json("{\"h2\":true}");
+        res.json_write([](void*, char* dst, std::size_t cap, std::size_t& n) noexcept {
+            constexpr std::string_view json = R"({"h2":true})";
+            n = json.size();
+            if (cap >= n) std::memcpy(dst, json.data(), n);
+        });
     });
 
     cli.start();
@@ -1586,6 +1653,8 @@ static void test_h2_session() {
     CHECK(req_received);
     CHECK(req_path == "/h2-test");
     CHECK(srv.out_size() > 0);
+    const std::string_view wire(reinterpret_cast<const char*>(srv.out_data()), srv.out_size());
+    CHECK(wire.find(R"({"h2":true})") != std::string_view::npos);
     // Feed server response back to client (validates framing)
     CHECK(cli.feed(srv.out_data(), srv.out_size()));
     srv.consume_out(srv.out_size());
@@ -1637,6 +1706,11 @@ static void test_ws_live_and_broadcast() {
     std::string rmsg;
     CHECK(client.recv_message(rop, rmsg));
     CHECK(rop == ws::Opcode::Text && rmsg == "echo:salam");
+    const std::string large(5100, 'a');
+    CHECK(client.send_text(large));
+    CHECK(client.send_text("next"));
+    CHECK(client.recv_message(rop, rmsg) && rmsg == "echo:" + large);
+    CHECK(client.recv_message(rop, rmsg) && rmsg == "echo:next");
     client.close();
 
     // Fragmented message reassembly (RFC 6455 §5.4) via a raw socket client:

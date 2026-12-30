@@ -355,6 +355,7 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
     std::uint8_t tmp[16384];
     bool headers_done = false;
     bool is_chunked = false;
+    Http1Parser::ChunkCursor chunks;
     bool has_cl = false;
     bool resp_keep_alive = false;
     std::size_t header_end_len = 0;
@@ -435,17 +436,13 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
         }
         // Without either framing field, the response ends at EOF.
         if (is_chunked) {
-            const std::string_view csrc(c.recv_buf.data() + header_end_len,
-                                        c.recv_buf.size() - header_end_len);
-            decoded.resize(csrc.size());
-            std::size_t dlen = 0, dcons = 0;
-            const ParseResult cr = Http1Parser::decode_chunked(
-                csrc, decoded.data(), decoded.size(), dlen, dcons);
+            const auto size = c.recv_buf.size() - header_end_len;
+            char* data = c.recv_buf.data() + header_end_len;
+            const auto cr = Http1Parser::decode_chunked_inplace(data, size, size, chunks);
             if (cr == ParseResult::Complete) {
-                decoded.resize(dlen);
-                resp.body = std::move(decoded);
+                resp.body.assign(data, chunks.decoded);
                 resp.ok = true;
-                att.reusable = resp_keep_alive && dcons == csrc.size();
+                att.reusable = resp_keep_alive && chunks.wire == size;
                 return att;
             }
             if (cr == ParseResult::Error) {

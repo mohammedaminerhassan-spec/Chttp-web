@@ -402,22 +402,6 @@ void HpackCodec::add_dynamic(std::string_view name, std::string_view value) noex
     dynamic_bytes_ += entry_size;
 }
 
-int HpackCodec::find_static_exact(std::string_view name, std::string_view value) const noexcept {
-    for (std::size_t i = 1; i <= kStaticTableSize; ++i) {
-        if (kStaticTable[i].name == name && kStaticTable[i].value == value) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-int HpackCodec::find_static_name(std::string_view name) const noexcept {
-    for (std::size_t i = 1; i <= kStaticTableSize; ++i) {
-        if (kStaticTable[i].name == name) return static_cast<int>(i);
-    }
-    return -1;
-}
-
 std::size_t HpackCodec::encode(const Header* headers, std::size_t count,
                                std::uint8_t* dst, std::size_t cap) noexcept {
     if (!headers || !dst) return 0;
@@ -427,7 +411,14 @@ std::size_t HpackCodec::encode(const Header* headers, std::size_t count,
         const std::string_view val  = headers[i].value;
 
         // 1. Exact static table match (1 byte!)
-        const int exact = find_static_exact(name, val);
+        // RFC 7541 groups identical names contiguously. Scan once for
+        // the first name and check only its group for an exact match.
+        std::size_t nidx = 1;
+        while (nidx <= kStaticTableSize && kStaticTable[nidx].name != name) ++nidx;
+        std::size_t exact = 0;
+        for (auto j = nidx; j <= kStaticTableSize && kStaticTable[j].name == name; ++j) {
+            if (kStaticTable[j].value == val) { exact = j; break; }
+        }
         if (exact > 0) {
             const std::size_t n = encode_int(dst + pos, cap - pos, static_cast<std::size_t>(exact), 7, 0x80);
             if (n == 0) return 0;
@@ -436,8 +427,7 @@ std::size_t HpackCodec::encode(const Header* headers, std::size_t count,
         }
 
         // 2. Literal header without indexing, indexed name (4-bit prefix)
-        const int nidx = find_static_name(name);
-        if (nidx > 0) {
+        if (nidx <= kStaticTableSize) {
             const std::size_t n = encode_int(dst + pos, cap - pos, static_cast<std::size_t>(nidx), 4, 0x00);
             if (n == 0) return 0;
             pos += n;

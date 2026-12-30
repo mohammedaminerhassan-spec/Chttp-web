@@ -12,6 +12,42 @@
 
 namespace chttp {
 
+void Response::materialize_writer(char* scratch, std::size_t capacity) noexcept {
+    if (!body_writer) return;
+    constexpr std::size_t limit = 64u << 20;
+    auto writer = body_writer;
+    void* ctx = body_writer_ctx;
+    body_writer = nullptr;
+    body_writer_ctx = nullptr;
+    std::size_t length = 0;
+    if (scratch && capacity) {
+        writer(ctx, scratch, capacity, length);
+        if (length <= capacity) {
+            body_view = {scratch, length};
+            return;
+        }
+    }
+    std::size_t cap = 8192;
+    for (;;) {
+        if (length > cap && length <= limit) cap = length;
+        body_owned.resize(cap);
+        length = 0;
+        writer(ctx, body_owned.data(), cap, length);
+        if (length <= cap) {
+            body_owned.resize(length);
+            body_view = body_owned;
+            return;
+        }
+        if (cap == limit) {
+            reset();
+            text("Response too large", 500);
+            return;
+        }
+        cap = cap > limit / 2 ? limit : cap * 2;
+    }
+}
+
+
 namespace {
 
 std::atomic<std::uint64_t> g_next_router_id{1};
@@ -156,10 +192,13 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
 
         // Per-worker mmap cache: first request for a file resolves +
         // validates the canonical path and mmaps it (page-cache shared,
-        // zero-copy body view). Later requests cost one fstat on the
-        // already-open fd (immune to path-swap races) and serve straight
+        // zero-copy body view). Later requests cost one stat on the
+        // original path (detects atomic replacements) and serve straight
         // from the mapping — no open/read syscalls, no string copies.
         struct CachedFile {
+            std::string path;
+            dev_t device{};
+            ino_t inode{};
             int fd = -1;
             const void* map = nullptr;
             std::size_t len = 0;
@@ -170,7 +209,7 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             CachedFile(const CachedFile&) = delete;
             CachedFile& operator=(const CachedFile&) = delete;
             CachedFile(CachedFile&& o) noexcept
-                : fd(o.fd), map(o.map), len(o.len), mtime_sec(o.mtime_sec),
+                : path(std::move(o.path)), device(o.device), inode(o.inode), fd(o.fd), map(o.map), len(o.len), mtime_sec(o.mtime_sec),
                   mtime_nsec(o.mtime_nsec), mime(o.mime) {
                 o.fd = -1; o.map = nullptr; o.len = 0;
             }
@@ -178,6 +217,7 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
                 if (this != &o) {
                     if (map) ::munmap(const_cast<void*>(map), len);
                     if (fd >= 0) ::close(fd);
+                    path = std::move(o.path); device = o.device; inode = o.inode;
                     fd = o.fd; map = o.map; len = o.len;
                     mtime_sec = o.mtime_sec; mtime_nsec = o.mtime_nsec; mime = o.mime;
                     o.fd = -1; o.map = nullptr; o.len = 0;
@@ -223,7 +263,8 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
         if (auto it = cache.find(rest); it != cache.end()) {
             CachedFile& cf = it->second;
             struct stat st {};
-            if (::fstat(cf.fd, &st) == 0 && static_cast<std::size_t>(st.st_size) == cf.len &&
+            if (::stat(cf.path.c_str(), &st) == 0 && st.st_dev == cf.device &&
+                st.st_ino == cf.inode && static_cast<std::size_t>(st.st_size) == cf.len &&
                 static_cast<std::int64_t>(st.st_mtime) == cf.mtime_sec &&
                 st.st_mtim.tv_nsec == cf.mtime_nsec) {
                 respond(cf.mime, cf.map, cf.len);
@@ -273,9 +314,12 @@ void Router::serve_static(std::string_view url_prefix, std::string_view root_dir
             }
             map = m;
         }
-        if (cache.size() >= 1024) cache.clear();
+        if (cache.size() >= 1024) cache.erase(cache.begin());
         const char* mime = mime_for_extension(canon.extension().string());
         CachedFile cf;
+        cf.path = candidate.native();
+        cf.device = st.st_dev;
+        cf.inode = st.st_ino;
         cf.fd = fd;
         cf.map = map;
         cf.len = size;

@@ -121,8 +121,6 @@ private:
     };
 
     void add_dynamic(std::string_view name, std::string_view value) noexcept;
-    [[nodiscard]] int find_static_exact(std::string_view name, std::string_view value) const noexcept;
-    [[nodiscard]] int find_static_name(std::string_view name) const noexcept;
 
     std::size_t           max_table_bytes_;
     std::size_t           max_table_limit_;

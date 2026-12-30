@@ -34,6 +34,16 @@ public:
     [[nodiscard]] static ParseResult parse_response(std::string_view buf, HttpResponseView& out,
                                                     std::size_t& consumed, bool head_only = false) noexcept;
 
+    // Append raw fragments to the same logical buffer between calls. Complete
+    // chunks are compacted into its prefix and never decoded again. The
+    // cursor stores offsets, so moving/reallocating the buffer is safe.
+    struct ChunkCursor {
+        std::size_t wire = 0;
+        std::size_t decoded = 0;
+    };
+    [[nodiscard]] static ParseResult decode_chunked_inplace(char* data, std::size_t size,
+                                                           std::size_t limit, ChunkCursor& cursor) noexcept;
+
     // Decode HTTP/1.1 chunked transfer-encoding payload into `dst`.
     [[nodiscard]] static ParseResult decode_chunked(std::string_view src, char* dst, std::size_t dst_cap,
                                                     std::size_t& out_decoded, std::size_t& out_consumed) noexcept;

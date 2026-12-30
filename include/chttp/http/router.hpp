@@ -159,6 +159,10 @@ struct Response {
         content_length_override.reset();
     }
 
+    // For transports that cannot write directly into the HTTP/1 output buffer.
+    // A successful scratch view remains valid only while scratch is alive.
+    void materialize_writer(char* scratch = nullptr, std::size_t capacity = 0) noexcept;
+
     [[nodiscard]] CHTTP_FORCE_INLINE std::string_view body() const noexcept {
         return body_owned.empty() ? body_view : std::string_view(body_owned);
     }

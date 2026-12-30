@@ -810,17 +810,17 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
     return ParseResult::Complete;
 }
 
-ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::size_t dst_cap,
-                                        std::size_t& out_decoded, std::size_t& out_consumed) noexcept {
-    out_decoded = 0;
-    out_consumed = 0;
-
-    std::size_t pos = 0;
+static ParseResult decode_chunks(std::string_view src, char* dst, std::size_t dst_cap,
+                                  Http1Parser::ChunkCursor& cursor) noexcept {
+    std::size_t pos = cursor.wire;
+    auto& out_decoded = cursor.decoded;
+    if (pos > src.size() || out_decoded > pos || out_decoded > dst_cap) return ParseResult::Error;
     while (pos < src.size()) {
         const char* cr = simd::find_byte(src.data() + pos, src.size() - pos, '\r');
-        if (!cr || static_cast<std::size_t>((cr - src.data()) + 1) >= src.size() || cr[1] != '\n') {
+        if (!cr || static_cast<std::size_t>((cr - src.data()) + 1) >= src.size()) {
             return ParseResult::Incomplete;
         }
+        if (cr[1] != '\n') return ParseResult::Error;
         const std::size_t line_len = static_cast<std::size_t>(cr - (src.data() + pos));
         std::size_t chunk_size = 0;
         if (!parse_size_hex(src.substr(pos, line_len), chunk_size)) {
@@ -835,7 +835,7 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
             for (;;) {
                 if (src.size() - pos < 2) return ParseResult::Incomplete;
                 if (src[pos] == '\r' && src[pos + 1] == '\n') {
-                    out_consumed = pos + 2;
+                    cursor.wire = pos + 2;
                     return ParseResult::Complete;
                 }
                 const char* start = src.data() + pos;
@@ -869,13 +869,29 @@ ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::si
         if (out_decoded > dst_cap || chunk_size > dst_cap - out_decoded || (chunk_size > 0 && !dst)) {
             return ParseResult::Error;
         }
-        if (chunk_size > 0) std::memcpy(dst + out_decoded, src.data() + pos, chunk_size);
+        if (chunk_size > 0) std::memmove(dst + out_decoded, src.data() + pos, chunk_size);
         out_decoded += chunk_size;
         pos += chunk_size;
         if (src[pos] != '\r' || src[pos + 1] != '\n') return ParseResult::Error;
         pos += 2;
+        cursor.wire = pos;
     }
     return ParseResult::Incomplete;
+}
+
+ParseResult Http1Parser::decode_chunked_inplace(char* data, std::size_t size, std::size_t limit,
+                                                ChunkCursor& cursor) noexcept {
+    if (!data) return size ? ParseResult::Error : ParseResult::Incomplete;
+    return decode_chunks({data, size}, data, limit, cursor);
+}
+
+ParseResult Http1Parser::decode_chunked(std::string_view src, char* dst, std::size_t dst_cap,
+                                        std::size_t& out_decoded, std::size_t& out_consumed) noexcept {
+    ChunkCursor cursor;
+    const auto result = decode_chunks(src, dst, dst_cap, cursor);
+    out_decoded = cursor.decoded;
+    out_consumed = result == ParseResult::Complete ? cursor.wire : 0;
+    return result;
 }
 
 } // namespace chttp

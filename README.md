@@ -85,13 +85,73 @@ if (!server.enable_tls("certs/fullchain.pem", "certs/privkey.pem")) return 1;
 Register routes and middleware before starting workers. The workers share
 the router during request handling.
 
+## Building a protocol on the network layer
+
+Use C++20 and Linux. The standalone target builds TCP, UDP, DNS, timers,
+memory primitives and the epoll reactor without compiling HTTP, TLS or JSON.
+
+```sh
+cmake -S . -B build-net -DCHTTP_NETWORK_ONLY=ON
+cmake --build build-net --parallel
+ctest --test-dir build-net --output-on-failure
+```
+
+In a parent CMake project, add this repository with `add_subdirectory`,
+link your target to `chttp::net` and include `<chttp/net.hpp>`. Applications
+using the full `chttp` target already have these APIs. Rebuild consumers
+after upgrading because the layout of EventLoop has changed.
+
+```cpp
+#include <chttp/net.hpp>
+#include <thread>
+
+int main() {
+    chttp::EventLoop loop;
+    std::thread worker([&] { loop.run(); });
+    bool queued = loop.post([](void* context) noexcept {
+        auto& owner = *static_cast<chttp::EventLoop*>(context);
+        // Register sockets or schedule timers here on the owning thread.
+        owner.stop();
+    }, &loop);
+    if (!queued) {
+        while (!loop.is_running()) std::this_thread::yield();
+        loop.stop();
+    }
+    worker.join();
+    return queued ? 0 : 1;
+}
+```
+
+- One thread owns polling, socket registration and timer operations.
+  Other threads can call `post` and `stop`. Keep the loop and callback
+  context alive through dispatch. Join all producers before destruction.
+- `post` queues a function pointer and context. It returns false for a null
+  callback, unavailable wakeup or a full queue (4096 pending callbacks).
+  An eventfd wakes the owner once per batch. Callbacks run in FIFO order
+  outside the queue lock. A callback can enqueue more work for another poll.
+  To drain accepted work, stop producers and enqueue a final stop callback.
+- Watch nonblocking descriptors with `add`. Keep the returned handle for
+  `modify_handle` and `remove_handle`. Drain edge-triggered reads until
+  `WouldBlock`. Remove the registration before closing the descriptor.
+- `TcpSocket::sendv_some` and `recvv_some` take a span of Linux iovec
+  descriptors. A successful call can transfer only part of the data.
+  Advance by the returned byte count and retain unsent data for the next
+  writable event.
+
+HTTP/1 now compacts complete chunks in the receive buffer. The legacy
+`ServerConfig::arena_size` field remains for source compatibility and has
+no effect on this path. A direct JSON writer can be called again if it
+outgrows its first buffer. Keep it idempotent and keep its context alive
+until serialization completes. The fallback stops at 64 MiB and reports
+HTTP 500 if the body still does not fit.
+
 ## Features
 
 - **Core Memory**: cache-line aligned `Arena` bump allocator, intrusive `ObjectPool`
   and `SlabPool` with lazy allocation of fresh slots, `FixedVector` /
   `SmallVector`, power-of-2 `RingBuffer`, wait-free `SpscQueue`, O(1) hashed
   `TimerWheel`, 1-second `DateCache`.
-- **Event Loop**: Linux `epoll` (edge-triggered + O(1) `fd_to_idx_` dispatch,
+- **Event Loop**: Linux `epoll` (edge-triggered + generation-checked handle dispatch,
   spin-before-block after busy polls) as default, with an opt-in `io_uring`
   backend (`ServerConfig::use_io_uring`, batched receives across connections,
   fallback to epoll). Linux only, with per-worker `SO_REUSEPORT` sockets
@@ -126,7 +186,7 @@ the router during request handling.
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release   # GCC or Clang
 cmake --build build --parallel
-./build/chttp_tests
+ctest --test-dir build --output-on-failure
 ./build/chttp_bench
 ```
 
