@@ -333,6 +333,39 @@ IoResult TcpSocket::send_some(const std::uint8_t* src, std::size_t len, std::siz
     return IoResult::Error;
 }
 
+namespace {
+
+template<bool Send>
+IoResult transfer_vector(int fd, std::span<const iovec> segments, std::size_t& bytes) noexcept {
+    bytes = 0;
+    if (fd < 0 || segments.empty() || segments.size() > IOV_MAX) return IoResult::Error;
+    while (!segments.empty() && !segments.front().iov_len) segments = segments.subspan(1);
+    if (segments.empty()) return IoResult::Error;
+    msghdr msg{};
+    // Neither system call modifies the iovec descriptors.
+    msg.msg_iov = const_cast<iovec*>(segments.data());
+    msg.msg_iovlen = segments.size();
+    ssize_t n;
+    do {
+        if constexpr (Send) n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+        else n = ::recvmsg(fd, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? IoResult::WouldBlock : IoResult::Error;
+    if (!n) return Send ? IoResult::WouldBlock : IoResult::Eof;
+    bytes = static_cast<std::size_t>(n);
+    return IoResult::Ok;
+}
+
+} // namespace
+
+IoResult TcpSocket::sendv_some(std::span<const iovec> segments, std::size_t& sent) noexcept {
+    return transfer_vector<true>(fd_, segments, sent);
+}
+
+IoResult TcpSocket::recvv_some(std::span<const iovec> segments, std::size_t& received) noexcept {
+    return transfer_vector<false>(fd_, segments, received);
+}
+
 bool TcpSocket::send_all_blocking(const std::uint8_t* src, std::size_t len, std::size_t& out_sent) noexcept {
     out_sent = 0;
     while (out_sent < len) {

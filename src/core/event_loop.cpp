@@ -5,6 +5,8 @@
 
 #include <sched.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <cerrno>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -25,10 +27,54 @@ EventLoop::EventLoop(std::size_t max_fds) noexcept
     // Start compact (128 slots) to minimize idle RSS; grows lazily on demand.
     slots_.reserve(max_fds < 128 ? max_fds : 128);
     epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+    if (epoll_fd_ < 0) return;
+    // Handle zero is reserved. Wakeups never consume a user registration.
+    wake_fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    epoll_event ev{};
+    ev.events = EPOLLIN;
+    if (wake_fd_ >= 0 && ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev) != 0) {
+        ::close(wake_fd_);
+        wake_fd_ = -1;
+    }
 }
 
 EventLoop::~EventLoop() noexcept {
+    if (wake_fd_ >= 0) ::close(wake_fd_);
     if (epoll_fd_ >= 0) ::close(epoll_fd_);
+}
+
+bool EventLoop::wake() noexcept {
+    if (wake_fd_ < 0) return false;
+    const std::uint64_t one = 1;
+    ssize_t n;
+    do { n = ::write(wake_fd_, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    return n == sizeof(one) || (n < 0 && errno == EAGAIN);
+}
+
+bool EventLoop::post(Task fn, void* arg) noexcept {
+    if (!fn || wake_fd_ < 0) return false;
+    std::lock_guard lock(task_mutex_);
+    if (pending_.size() >= kMaxPendingTasks) return false;
+    // One wakeup per batch. The consumer takes this lock before swapping.
+    if (pending_.empty() && !wake()) return false;
+    pending_.push_back({fn, arg});
+    return true;
+}
+
+void EventLoop::run_tasks() noexcept {
+    std::uint64_t count;
+    while (::read(wake_fd_, &count, sizeof(count)) < 0 && errno == EINTR) {}
+    {
+        std::lock_guard lock(task_mutex_);
+        pending_.swap(ready_);
+    }
+    for (auto task : ready_) task.fn(task.arg);
+    ready_.clear();
+}
+
+void EventLoop::stop() noexcept {
+    running_.store(false, std::memory_order_release);
+    wake();
 }
 
 std::uint64_t EventLoop::add(chttp_socket_t fd, std::uint32_t events, EventCallback cb, void* user_data) noexcept {
@@ -128,6 +174,7 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
         // possibly reused) that registration.
         for (int i = 0; i < n; ++i) {
             const std::uint64_t handle = evs[i].data.u64;
+            if (CHTTP_UNLIKELY(handle == 0)) { run_tasks(); continue; }
             FdEntry* ep = lookup(handle);
             if (!ep) continue;
             const FdEntry e = *ep; // snapshot: callback may mutate slots_

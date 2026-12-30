@@ -11,6 +11,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+option(CHTTP_NETWORK_ONLY "Only build the TCP/UDP reactor and its tests" OFF)
 option(CHTTP_ENABLE_TLS "Enable OpenSSL TLS 1.3 + ALPN support" ON)
 option(CHTTP_ENABLE_URING "Enable optional io_uring backend on Linux" ON)
 option(CHTTP_BUILD_TESTS "Build unit and integration tests" ON)
@@ -47,6 +48,26 @@ else()
     set(CHTTP_LTO_FLAG -flto)
 endif()
 
+find_package(Threads REQUIRED)
+set(CHTTP_NET_SOURCES src/core/socket.cpp src/core/udp_socket.cpp src/core/event_loop.cpp)
+# The standalone target has no HTTP, JSON, TLS or liburing dependencies.
+add_library(chttp_net STATIC EXCLUDE_FROM_ALL ${CHTTP_NET_SOURCES})
+add_library(chttp::net ALIAS chttp_net)
+target_include_directories(chttp_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_features(chttp_net PUBLIC cxx_std_20)
+target_link_libraries(chttp_net PUBLIC Threads::Threads)
+target_compile_options(chttp_net PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
+if(CHTTP_BUILD_TESTS)
+    enable_testing()
+    add_executable(chttp_net_tests tests/test_net.cpp)
+    target_link_libraries(chttp_net_tests PRIVATE chttp::net)
+    add_test(NAME network COMMAND chttp_net_tests)
+endif()
+if(CHTTP_NETWORK_ONLY)
+    set_target_properties(chttp_net PROPERTIES EXCLUDE_FROM_ALL FALSE)
+    return()
+endif()
+
 # ============================================================================
 # simdjson (vendored singleheader)
 # ============================================================================
@@ -77,9 +98,7 @@ endif()
 # Chttp Core Library
 # ============================================================================
 add_library(chttp STATIC
-    src/core/socket.cpp
-    src/core/udp_socket.cpp
-    src/core/event_loop.cpp
+    ${CHTTP_NET_SOURCES}
     src/tls/tls_context.cpp
     src/http/http1_parser.cpp
     src/http/http2_codec.cpp
@@ -167,7 +186,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endif()
 endif()
 
-find_package(Threads REQUIRED)
 target_link_libraries(chttp PUBLIC Threads::Threads)
 # Optional io_uring backend (Linux): batched recv across connections.
 # Missing liburing (or kernel without io_uring) falls back to epoll.
@@ -178,7 +196,9 @@ if(CHTTP_ENABLE_URING)
     set(CMAKE_FIND_LIBRARY_SUFFIXES ".a;.so")
     find_library(CHTTP_URING_LIBRARY NAMES uring)
     set(CMAKE_FIND_LIBRARY_SUFFIXES ${_chttp_uring_suffixes})
-    if(CHTTP_URING_LIBRARY)
+    find_path(CHTTP_URING_INCLUDE_DIR liburing.h)
+    if(CHTTP_URING_LIBRARY AND CHTTP_URING_INCLUDE_DIR)
+        target_include_directories(chttp SYSTEM PUBLIC ${CHTTP_URING_INCLUDE_DIR})
         message(STATUS "Chttp: liburing found (${CHTTP_URING_LIBRARY}) — io_uring backend enabled")
         target_link_libraries(chttp PUBLIC ${CHTTP_URING_LIBRARY})
         target_compile_definitions(chttp PUBLIC CHTTP_HAS_LIBURING=1)
@@ -206,6 +226,7 @@ endif()
 if(CHTTP_BUILD_TESTS)
     add_executable(chttp_tests tests/test_all.cpp)
     target_link_libraries(chttp_tests PRIVATE chttp)
+    add_test(NAME framework COMMAND chttp_tests)
 endif()
 
 if(CHTTP_BUILD_BENCHMARKS)

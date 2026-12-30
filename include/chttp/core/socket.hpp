@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
+#include <span>
+#include <sys/uio.h>
 
 namespace chttp {
 
@@ -39,7 +41,7 @@ using DnsCallback = void (*)(void* user, bool ok, const void* addr, std::uint32_
 // sockaddr_storage owned by the resolver job: copy it inside the callback.
 // On a cache hit the callback may run synchronously on the calling thread.
 // Callbacks run on resolver threads: they must NOT touch EventLoop state
-// directly (hand results back through your own SPSC/eventfd).
+// directly (use EventLoop::post to hand off an owned copy).
 [[nodiscard]] bool dns_resolve_async(std::string_view host, std::uint16_t port,
                                      DnsCallback cb, void* user) noexcept;
 
@@ -105,6 +107,12 @@ public:
     // Zero-copy raw read/write (single syscall each)
     IoResult recv_some(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept;
     IoResult send_some(const std::uint8_t* src, std::size_t len, std::size_t& out_sent) noexcept;
+
+    // Scatter/gather without concatenating protocol headers and payloads.
+    // The byte count can stop partway through any segment. At least one
+    // segment must be nonempty. Callers retain all storage.
+    IoResult sendv_some(std::span<const iovec> segments, std::size_t& sent) noexcept;
+    IoResult recvv_some(std::span<const iovec> segments, std::size_t& received) noexcept;
 
     // Blocking send loop (for sockets in blocking mode / with SO_SNDTIMEO):
     // retries on EINTR, stops at the first WouldBlock/Error with `out_sent`

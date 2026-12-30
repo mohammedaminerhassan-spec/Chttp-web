@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <mutex>
 
 namespace chttp {
 
@@ -51,9 +52,16 @@ public:
     int poll_once(int timeout_ms = 10, std::uint64_t now_ms_hint = 0) noexcept;
     void tick_timers(std::uint64_t now_ms) noexcept { timers_.tick(now_ms); }
 
+    // Thread-safe bounded FIFO. The caller keeps user_data alive until dispatch.
+    // post() and stop() may run off-loop. Registration, timers and polling
+    // belong to a single owner thread. Never recursively poll from a callback.
+    using Task = void (*)(void*) noexcept;
+    static constexpr std::size_t kMaxPendingTasks = 4096;
+    [[nodiscard]] bool post(Task fn, void* user_data = nullptr) noexcept;
+
     // Run until stop() is called
     void run() noexcept;
-    void stop() noexcept { running_.store(false, std::memory_order_release); }
+    void stop() noexcept;
     [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     [[nodiscard]] TimerWheel& timers() noexcept { return timers_; }
@@ -91,6 +99,12 @@ private:
     bool                  had_events_ = false;
 
     int epoll_fd_ = -1;
+    int wake_fd_ = -1;
+    struct Work { Task fn; void* arg; };
+    std::mutex task_mutex_;
+    std::vector<Work> pending_, ready_;
+    bool wake() noexcept;
+    void run_tasks() noexcept;
 };
 
 } // namespace chttp
