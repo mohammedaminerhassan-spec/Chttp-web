@@ -221,6 +221,26 @@ jobs:
         run: |
           clang -O3 -DNDEBUG -pthread benchmarks/arena/raw_c/main.c -o benchmarks/arena/raw_c/bench_raw_c
 
+      - name: Build raw-io_uring (C)
+        continue-on-error: true
+        run: |
+          clang -O3 -DNDEBUG -pthread benchmarks/arena/raw_uring/main.c -luring -o benchmarks/arena/raw_uring/bench_raw_uring
+
+      - name: Build hyper (Rust)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/hyper/Cargo.toml
+
+      - name: Build glommio (Rust io_uring)
+        continue-on-error: true
+        run: |
+          cargo build --release --manifest-path benchmarks/arena/glommio/Cargo.toml
+
+      - name: Build fiber (Go)
+        continue-on-error: true
+        run: |
+          (cd benchmarks/arena/fiber && go mod tidy && go build -o bench_fiber .)
+
       - name: Build http.zig (Zig)
         continue-on-error: true
         run: |

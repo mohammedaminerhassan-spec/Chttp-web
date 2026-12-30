@@ -17,10 +17,14 @@ FRAMEWORKS=(
   "uWebSockets (C++20)|${SCRIPT_DIR}/uwebsockets/build/bench_uws|"
   "Cinatra (C++20)|${SCRIPT_DIR}/cinatra/build/bench_cinatra|"
   "Actix-web (Rust)|${SCRIPT_DIR}/actix/target/release/bench_actix|"
+  "hyper (Rust)|${SCRIPT_DIR}/hyper/target/release/bench_hyper|"
   "monoio (Rust io_uring)|${SCRIPT_DIR}/monoio/target/release/bench_monoio|"
+  "glommio (Rust io_uring)|${SCRIPT_DIR}/glommio/target/release/bench_glommio|"
   "gnet (Go)|${SCRIPT_DIR}/gnet/bench_gnet|"
   "evio (Go)|${SCRIPT_DIR}/evio/bench_evio|"
+  "fiber (Go)|${SCRIPT_DIR}/fiber/bench_fiber|"
   "raw-epoll (C)|${SCRIPT_DIR}/raw_c/bench_raw_c|"
+  "raw-io_uring (C)|${SCRIPT_DIR}/raw_uring/bench_raw_uring|"
   "http.zig (Zig)|${SCRIPT_DIR}/httpzig/zig-out/bin/bench_httpzig|"
 )
 
