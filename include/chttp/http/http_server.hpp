@@ -169,6 +169,7 @@ private:
 #if defined(CHTTP_PLATFORM_LINUX) && defined(CHTTP_HAS_LIBURING)
         bool                   uring_poll_pending = false;
         bool                   uring_send_pending = false; // an IORING_OP_SEND SQE is in flight for this conn
+        bool                   uring_recv_active  = false; // a multishot recv SQE is armed for this conn
         bool                   uring_deferred     = false; // closed, slot released when uring_ops hits 0
         bool                   uring_in_wait      = false; // present in UringState::wait_recv queue
 #endif
@@ -226,6 +227,9 @@ private:
         static constexpr int  kSliceCount     = 1024;
         static constexpr int  kTxSliceSize    = 8192;
         static constexpr int  kTxSliceCount   = 1024;
+        static constexpr std::uint16_t kBgid  = 1;
+        struct io_uring_buf_ring* buf_ring    = nullptr;
+        bool                  multishot_recv  = false;
         std::uint8_t*         slices          = nullptr; // lazily-touched recv slab
         std::uint8_t*         tx_slices       = nullptr; // lazily-touched send slab
         int                   free_slices[kSliceCount]{};
@@ -241,6 +245,12 @@ private:
 
         ~UringState() noexcept {
             if (initialized) {
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+                if (buf_ring) {
+                    ::io_uring_free_buf_ring(&ring, buf_ring, kSliceCount, kBgid);
+                    buf_ring = nullptr;
+                }
+#endif
                 ::io_uring_queue_exit(&ring);
                 initialized = false;
             }

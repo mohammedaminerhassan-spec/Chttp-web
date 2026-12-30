@@ -2257,8 +2257,6 @@ void HttpServer::close_conn(Connection* conn) noexcept {
 bool HttpServer::init_uring(Worker* w) noexcept {
     static_assert(alignof(Connection) >= 8, "io_uring user_data uses low 3 tag bits");
     if (w->uring) return w->uring_mode;
-    // A posted receive owns one slice, even when the peer stays idle.
-    if (cfg_.max_conns > UringState::kSliceCount) return false;
     auto u = std::make_unique<UringState>();
     // Prefer SQPOLL when explicitly requested (kernel thread submits without
     // io_uring_enter on busy pipelines); otherwise modern single-issuer
@@ -2295,6 +2293,31 @@ bool HttpServer::init_uring(Worker* w) noexcept {
         ::io_uring_queue_exit(&u->ring);
         if (u->slices) { aligned_free_bytes(u->slices); u->slices = nullptr; }
         if (u->tx_slices) { aligned_free_bytes(u->tx_slices); u->tx_slices = nullptr; }
+        return false;
+    }
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+    // Provided buffer ring + multishot recv: idle connections hold ZERO buffer
+    // slices, and active pipelines never re-arm recv per packet.
+    int br_err = 0;
+    u->buf_ring = ::io_uring_setup_buf_ring(&u->ring, UringState::kSliceCount, UringState::kBgid, 0, &br_err);
+    if (u->buf_ring) {
+        const int mask = ::io_uring_buf_ring_mask(UringState::kSliceCount);
+        for (int i = 0; i < UringState::kSliceCount; ++i) {
+            ::io_uring_buf_ring_add(u->buf_ring,
+                                    u->slices + static_cast<std::size_t>(i) * UringState::kSliceSize,
+                                    UringState::kSliceSize,
+                                    static_cast<unsigned short>(i), mask, i);
+        }
+        ::io_uring_buf_ring_advance(u->buf_ring, UringState::kSliceCount);
+        u->multishot_recv = true;
+    }
+#endif
+    if (!u->multishot_recv && cfg_.max_conns > UringState::kSliceCount) {
+        // Without a provided buffer ring, a posted single-shot receive owns one
+        // slice even while idle; fall back to epoll when max_conns exceeds it.
+        ::io_uring_queue_exit(&u->ring);
+        aligned_free_bytes(u->slices); u->slices = nullptr;
+        aligned_free_bytes(u->tx_slices); u->tx_slices = nullptr;
         return false;
     }
     for (int i = UringState::kSliceCount - 1; i >= 0; --i) u->free_slices[u->free_count++] = i;
@@ -2337,8 +2360,29 @@ void HttpServer::maybe_release_deferred(Worker* w, Connection* conn) noexcept {
 
 void HttpServer::uring_submit_recv(Worker* w, Connection* conn) noexcept {
     if (conn->uring_deferred || conn->read_paused || conn->state == ConnState::Closing ||
-        conn->uring_slice >= 0 || conn->uring_in_wait) return;
+        conn->uring_slice >= 0 || conn->uring_recv_active || conn->uring_in_wait) return;
     UringState& u = *w->uring;
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+    if (u.multishot_recv) {
+        io_uring_sqe* sqe = ::io_uring_get_sqe(&u.ring);
+        if (!sqe) {
+            ::io_uring_submit(&u.ring);
+            sqe = ::io_uring_get_sqe(&u.ring);
+            if (!sqe) {
+                conn->uring_in_wait = true;
+                u.wait_recv.push_back(conn);
+                return;
+            }
+        }
+        ::io_uring_prep_recv_multishot(sqe, conn->sock.native_handle(), nullptr, 0, 0);
+        sqe->buf_group = UringState::kBgid;
+        sqe->flags |= IOSQE_BUFFER_SELECT;
+        ::io_uring_sqe_set_data(sqe, conn);
+        conn->uring_recv_active = true;
+        ++conn->uring_ops;
+        return;
+    }
+#endif
     if (u.free_count == 0) {
         conn->uring_in_wait = true;
         u.wait_recv.push_back(conn);
@@ -2615,6 +2659,87 @@ void HttpServer::uring_loop(Worker* w) noexcept {
                 }
             } else {
                 Connection* conn = static_cast<Connection*>(ud);
+                const unsigned cqe_flags = cqe->flags;
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+                if (u.multishot_recv) {
+                    const bool has_more = (cqe_flags & IORING_CQE_F_MORE) != 0;
+                    if (!has_more) {
+                        conn->uring_recv_active = false;
+                        --conn->uring_ops;
+                    }
+                    const bool has_buf = (cqe_flags & IORING_CQE_F_BUFFER) != 0;
+                    const int bid = has_buf ? static_cast<int>(cqe_flags >> IORING_CQE_BUFFER_SHIFT) : -1;
+                    auto return_buf = [&u, bid]() noexcept {
+                        if (bid >= 0 && bid < UringState::kSliceCount) {
+                            ::io_uring_buf_ring_add(u.buf_ring,
+                                                    u.slices + static_cast<std::size_t>(bid) * UringState::kSliceSize,
+                                                    UringState::kSliceSize,
+                                                    static_cast<unsigned short>(bid),
+                                                    ::io_uring_buf_ring_mask(UringState::kSliceCount), 0);
+                            ::io_uring_buf_ring_advance(u.buf_ring, 1);
+                        }
+                    };
+                    ++data_cqes;
+                    if (conn->uring_deferred) {
+                        return_buf();
+                        if (!has_more) maybe_release_deferred(w, conn);
+                    } else if (res > 0 && has_buf) {
+                        w->bytes_in_plain += static_cast<std::uint64_t>(res);
+                        conn->last_active_ms = w->now_ms;
+                        std::uint8_t* data = u.slices + static_cast<std::size_t>(bid) * UringState::kSliceSize;
+                        bool closing = false;
+                        if (CHTTP_UNLIKELY(conn->read_paused)) {
+                            if (conn->tls != nullptr) {
+                                if (conn->tls->feed_encrypted(data, static_cast<std::size_t>(res)) !=
+                                    static_cast<std::size_t>(res)) {
+                                    closing = true;
+                                }
+                            } else {
+                                if (!conn->partial_rx) conn->partial_rx = w->acquire_partial_buf();
+                                if (!conn->partial_rx ||
+                                    over_budget(w->partial_bytes, static_cast<std::size_t>(res), cfg_.max_total_partial_bytes)) {
+                                    closing = true;
+                                } else {
+                                    conn->partial_rx->append(reinterpret_cast<const char*>(data), static_cast<std::size_t>(res));
+                                    w->partial_bytes += static_cast<std::size_t>(res);
+                                }
+                            }
+                        } else if (conn->tls != nullptr) {
+                            closing = feed_tls(conn, data, static_cast<std::size_t>(res));
+                        } else {
+                            process_read_data(conn, data, static_cast<std::size_t>(res));
+                        }
+                        return_buf();
+                        if (closing || conn->state == ConnState::Closing) {
+                            conn->state = ConnState::Closing;
+                            if (can_close_now(conn)) close_conn(conn);
+                            else if (!conn->uring_send_pending) conn_want_write(conn);
+                        } else if (!has_more && !conn->read_paused) {
+                            uring_submit_recv(w, conn);
+                        }
+                    } else if (res == -ENOBUFS && conn->state != ConnState::Closing) {
+                        return_buf();
+                        enqueue_wait_recv(conn);
+                    } else if (res == 0 || res == -ECONNRESET) {
+                        return_buf();
+                        conn->state = ConnState::Closing;
+                        if (can_close_now(conn)) close_conn(conn);
+                        else if (!conn->uring_send_pending) conn_want_write(conn);
+                    } else {
+                        return_buf();
+                        if ((res == -EAGAIN) && conn->state != ConnState::Closing) {
+                            if (!has_more) enqueue_wait_recv(conn);
+                        } else {
+                            conn->state = ConnState::Closing;
+                            if (can_close_now(conn)) close_conn(conn);
+                            else if (!conn->uring_send_pending) conn_want_write(conn);
+                        }
+                    }
+                    if (++completed == 128) break;
+                    continue;
+                }
+#endif
+                (void)cqe_flags;
                 --conn->uring_ops;
                 ++data_cqes;
                 if (conn->uring_deferred) {
@@ -2716,6 +2841,12 @@ void HttpServer::uring_loop(Worker* w) noexcept {
         w->conn_pool.release(conn);
         w->active_conns.store(w->active_conns.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
     }
+#if defined(IORING_RECV_MULTISHOT) && defined(IOSQE_BUFFER_SELECT)
+    if (u.buf_ring) {
+        ::io_uring_free_buf_ring(&ring, u.buf_ring, UringState::kSliceCount, UringState::kBgid);
+        u.buf_ring = nullptr;
+    }
+#endif
     ::io_uring_queue_exit(&ring);
     u.initialized = false;
     w->uring_mode = false;
