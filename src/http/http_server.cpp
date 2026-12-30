@@ -1720,7 +1720,14 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         std::size_t blen = 0;
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
                         if (CHTTP_UNLIKELY(blen > body_cap)) {
-                            resp.retry_writer(body_cap, blen);
+                            // Reuse uninitialized worker storage. send_large owns
+                            // any unsent bytes before this storage is reused.
+                            auto& scratch = w->writer_scratch;
+                            if (body_cap < Worker::kScratchLimit && blen <= Worker::kScratchLimit) {
+                                if (!scratch.data()) scratch = RawBuf<char>(Worker::kScratchLimit);
+                                if (scratch.data()) resp.materialize_writer(scratch.data(), scratch.size());
+                            }
+                            if (resp.body_writer) resp.retry_writer(body_cap, blen);
                             full_body = body = resp.body();
                         } else {
                             // Zero-temp fast path for the overwhelmingly common

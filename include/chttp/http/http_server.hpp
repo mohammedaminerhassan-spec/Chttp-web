@@ -278,6 +278,7 @@ private:
         std::string                               ws_reply_scratch;
         // Reuse moderate allocations and release exceptional peaks.
         std::string                               tx_scratch;
+        RawBuf<char> writer_scratch; // allocated only on a direct writer overflow
         static constexpr std::size_t kScratchLimit = 256 * 1024;
         // Worker-owned TLS scratch (lazily allocated on first TLS event:
         // 0 B / 0 RSS for plain HTTP workers, avoids 16 KB stack arrays on TLS).

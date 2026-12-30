@@ -933,6 +933,21 @@ static void test_router() {
     (*h3)(dummy, resp);
     CHECK(hit == 3);
 
+    // Register in reverse priority order and require clean parameter rollback.
+    r.get("/choice/*", [&](const HttpRequest&, Response&) { hit = 10; });
+    r.get("/choice/:first/b", [&](const HttpRequest&, Response&) { hit = 11; });
+    r.get("/choice/:second/b", [&](const HttpRequest&, Response&) { hit = 12; });
+    r.get("/choice/a/:id", [&](const HttpRequest&, Response&) { hit = 13; });
+    auto check_choice = [&](std::string_view path, int expected, std::string_view key) {
+        const auto* handler = r.match(HttpMethod::GET, path, params);
+        CHECK(handler != nullptr);
+        (*handler)(dummy, resp);
+        CHECK(hit == expected && params.size() == 1 && params[0].key == key);
+    };
+    check_choice("/choice/a/b", 13, "id");
+    check_choice("/choice/x/b", 11, "first");
+    check_choice("/choice/x/y", 10, "*");
+
     // Stateless lambda -> raw fast path; capturing lambda -> std::function.
     r.get("/raw", [](const HttpRequest&, Response& res) { res.text("raw-ok"); });
     const auto* eraw = r.match_entry(HttpMethod::GET, "/raw", params);

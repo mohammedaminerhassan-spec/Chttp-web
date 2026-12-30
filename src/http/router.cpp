@@ -173,8 +173,14 @@ void Router::add_impl(HttpMethod method, std::string_view pattern, RouteEntry en
             node.segment = std::move(key);
             node.is_param = is_param;
             node.is_wildcard = is_wild;
-            cur->children.push_back(std::move(node));
-            found = &cur->children.back();
+            // Order once during registration. Keep registration order within
+            // a priority class so ambiguous parameter names still backtrack.
+            auto pos = cur->children.begin();
+            while (pos != cur->children.end()) {
+                if (!is_wild && (pos->is_wildcard || (!is_param && pos->is_param))) break;
+                ++pos;
+            }
+            found = &*cur->children.insert(pos, std::move(node));
         }
         cur = found;
         if (is_wild) break;
@@ -359,32 +365,22 @@ bool Router::match_node(const TrieNode& node, std::string_view remaining,
     std::string_view next_rem = remaining;
     std::string_view seg = next_segment(next_rem);
 
-    // 1. Exact static child match (highest priority)
-    for (const auto& ch : node.children) {
-        if (!ch.is_param && !ch.is_wildcard && ch.segment == seg) {
-            if (match_node(ch, next_rem, params, out)) return true;
-        }
-    }
-
-    // 2. Parameter child match (:id)
+    // add_impl orders literals before parameters and wildcards.
     for (const auto& ch : node.children) {
         if (ch.is_param) {
-            const std::size_t saved = params.size();
-            if (!params.push_back(RouteParam{ch.segment, seg})) return false; // >kMaxRouteParams
+            const auto saved = params.size();
+            if (!params.push_back(RouteParam{ch.segment, seg})) return false;
             if (match_node(ch, next_rem, params, out)) return true;
             while (params.size() > saved) params.pop_back();
-        }
-    }
-
-    // 3. Wildcard catch-all (*)
-    for (const auto& ch : node.children) {
-        if (ch.is_wildcard && ch.has_handler) {
+        } else if (ch.is_wildcard) {
+            if (!ch.has_handler) continue;
             if (!params.push_back(RouteParam{"*", remaining})) return false;
             out = &ch.entry;
             return true;
+        } else if (ch.segment == seg && match_node(ch, next_rem, params, out)) {
+            return true;
         }
     }
-
     return false;
 }
 
