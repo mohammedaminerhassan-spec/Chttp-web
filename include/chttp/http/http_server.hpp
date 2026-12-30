@@ -363,19 +363,20 @@ private:
 
         // Cached 200-response header template (prefix up to Content-Length
         // digits + suffix after them), synced strictly to DateCache::current_sec().
-        alignas(32) char tmpl_prefix[160]{};
-        std::size_t      tmpl_prefix_len = 0;
-        char             tmpl_suffix[32]{};
-        std::size_t      tmpl_suffix_len = 0;
-        // Complete cached header (prefix + digits + "\r\n\r\n") for repeated
-        // body lengths: turns each hot response into 1 AVX2 copy + 1 body copy.
-        alignas(32) char tmpl_full_hdr[160]{};
-        std::size_t      tmpl_full_len      = 0;
-        std::size_t      tmpl_full_body_len = static_cast<std::size_t>(-1);
-        std::int64_t     tmpl_date_sec      = -1;
-        int              tmpl_kind          = -1; // 0=text/plain, 1=application/json
-        std::uint8_t     tmpl_writer_digits = 2;  // cached digit count for zero-memmove json_write (2 covers 10..99 B)
-        bool             tmpl_keep_alive    = false;
+        struct HeaderTemplate {
+            alignas(32) char prefix[160]{};
+            std::size_t      prefix_len = 0;
+            char             suffix[32]{};
+            std::size_t      suffix_len = 0;
+            // Complete cached header (prefix + digits + "\r\n\r\n") for repeated
+            // body lengths: turns each hot response into 1 AVX2 copy + 1 body copy.
+            alignas(32) char full_hdr[160]{};
+            std::size_t      full_len      = 0;
+            std::size_t      full_body_len = static_cast<std::size_t>(-1);
+            std::int64_t     date_sec      = -1;
+            std::uint8_t     writer_digits = 2;  // cached digit count for zero-memmove json_write (2 covers 10..99 B)
+        };
+        HeaderTemplate templates[2][2]; // content type, keep-alive
 
         Worker(HttpServer* srv, std::size_t worker_id, const ServerConfig& cfg) noexcept
             : server(srv)
@@ -425,6 +426,7 @@ private:
     void process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
     void process_h2(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
     void process_ws(Connection* conn, std::uint8_t* data, std::size_t len) noexcept;
+    bool send_large(Connection* conn, std::string_view header, std::string_view body) noexcept;
     bool write_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
     bool write_raw_or_queue(Connection* conn, const void* data, std::size_t len) noexcept;
     bool drain_tls_tx(Connection* conn) noexcept;

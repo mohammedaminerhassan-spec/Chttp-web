@@ -910,6 +910,10 @@ static void test_json() {
             if (!writer.overflow()) CHECK(writer.view() == expected);
         }
     };
+    exact(R"("a\nabcdefghijklmnopqrstuvwxy\t\u0000zz")", [](auto& w) {
+        constexpr char mixed[] = "a\nabcdefghijklmnopqrstuvwxy\t\0zz";
+        w.val_string(std::string_view(mixed, sizeof(mixed) - 1));
+    });
     exact("7", [](auto& w) { w.val_int(7); });
     exact("0", [](auto& w) { w.val_uint(0); });
     exact("-100", [](auto& w) { w.val_int(-100); });
@@ -920,7 +924,7 @@ static void test_json() {
     });
     exact(R"("")", [](auto& w) { w.val_string(""); });
 
-    for (std::size_t len = 7; len <= 17; ++len) {
+    for (std::size_t len = 1; len <= 49; ++len) {
         for (std::size_t pos = 0; pos < len; ++pos) {
             for (char c : {'"', '\\', '\n', 'a'}) {
                 std::string input(len, 'x');
@@ -1140,6 +1144,12 @@ static void test_http_client_features() {
         if (req.get_header("X-Test") == "v1") res.text("hdr-ok");
         else res.text("hdr-missing", 400);
     });
+    server.router().get("/j", [](const HttpRequest&, Response& res) { res.json("{}"); });
+    server.router().get("/t", [](const HttpRequest&, Response& res) { res.text("ok"); });
+    server.router().get("/s", [](const HttpRequest&, Response& res) {
+        res.text("slice");
+        res.content_type = res.content_type.substr(0, 10);
+    });
     server.router().get("/custom", [](const HttpRequest&, Response& res) {
         res.json_write([](void*, char* dst, std::size_t cap, std::size_t& len) noexcept {
             len = 2;
@@ -1188,6 +1198,17 @@ static void test_http_client_features() {
         CHECK(r.ok && r.status_code == 200 && r.body == "hdr-ok");
         auto r2 = client.get(urlbase + "/hdr");
         CHECK(r2.ok && r2.status_code == 400);
+    }
+    {
+        HttpClient client(3000);
+        for (int i = 0; i < 3; ++i) {
+            auto j = client.get(urlbase + "/j");
+            auto t = client.get(urlbase + "/t");
+            auto s = client.get(urlbase + "/s");
+            CHECK(j.ok && j.body == "{}" && j.content_type == "application/json");
+            CHECK(t.ok && t.body == "ok" && t.content_type == "text/plain; charset=utf-8");
+            CHECK(s.ok && s.body == "slice" && s.content_type == "text/plain");
+        }
     }
     // json_write overflow: 100 KB body must materialize and arrive intact.
     {
@@ -1356,9 +1377,16 @@ static void test_read_backpressure() {
     cfg.threads = 1;
     cfg.max_conns = 64;
     cfg.max_pending_tx = 256 * 1024;
+    cfg.sock_send_buf = 8192; // force partial writes even on loopback
+    std::atomic<unsigned> handled{0};
     HttpServer server(cfg);
-    server.router().get("/big", [](const HttpRequest&, Response& res) {
-        static const std::string big(100000, 'a');
+    server.router().get("/big", [&](const HttpRequest&, Response& res) {
+        ++handled;
+        static const std::string big = [] {
+            std::string bytes(100000, 'a');
+            for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i % 251);
+            return bytes;
+        }();
         res.text(big);
     });
     CHECK(server.bind());
@@ -1368,7 +1396,6 @@ static void test_read_backpressure() {
 
     TcpSocket c = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
     CHECK(c.valid());
-    c.set_recv_buf(8192); // tiny window: server send buffer fills fast
     c.set_recv_timeout_ms(8000);
     std::string reqs;
     for (int i = 0; i < 20; ++i) reqs += "GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
@@ -1376,20 +1403,40 @@ static void test_read_backpressure() {
     CHECK(c.send_some(reinterpret_cast<const std::uint8_t*>(reqs.data()), reqs.size(), sent) == IoResult::Ok);
     std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let server fill buffers + pause
 
-    std::size_t total = 0;
+    std::string wire;
     std::uint8_t buf[16384];
     bool eof = false;
-    while (total < 2002420u) { // 20 x (100121 wire bytes with current builder) -- see below
+    while (wire.size() < 2000000u) {
         std::size_t nr = 0;
         const IoResult rr = c.recv_some(buf, sizeof(buf), nr);
         if (rr == IoResult::Eof) { eof = true; break; }
         CHECK(rr == IoResult::Ok);
         if (rr != IoResult::Ok) break;
-        total += nr;
+        wire.append(reinterpret_cast<const char*>(buf), nr);
     }
     CHECK(!eof);
-    CHECK(total >= 2000000u); // all 20 x 100000 body bytes arrived
+    std::size_t pos = 0;
+    for (int i = 0; i < 20; ++i) {
+        auto end = wire.find("\r\n\r\n", pos);
+        CHECK(end != std::string::npos);
+        if (end == std::string::npos) break;
+        CHECK(wire.substr(pos, end - pos).starts_with("HTTP/1.1 200 OK"));
+        pos = end + 4;
+        while (wire.size() < pos + 100000) {
+            std::size_t nr = 0;
+            if (c.recv_some(buf, sizeof(buf), nr) != IoResult::Ok || !nr) break;
+            wire.append(reinterpret_cast<const char*>(buf), nr);
+        }
+        CHECK(wire.size() >= pos + 100000);
+        if (wire.size() < pos + 100000) break;
+        for (std::size_t j = 0; j < 100000; ++j) {
+            if (wire[pos + j] != static_cast<char>(j % 251)) { CHECK(false); break; }
+        }
+        pos += 100000;
+    }
+    CHECK(pos == wire.size());
     server.stop();
+    CHECK(handled == 20);
 }
 
 static void test_event_loop_failed_modify_state() {

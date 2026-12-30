@@ -300,16 +300,32 @@ private:
         const char* data = sv.data();
         const std::size_t len = sv.size();
 #if defined(__SSE2__)
-        // Inspect both ends in one register. Overlap is intentional for
-        // 8..15 bytes. No load or store crosses the string or output span.
-        if (len >= 8 && len <= 16 && cap_ - pos_ >= len + 2) {
-            const auto a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data));
-            const auto b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data + len - 8));
-            const auto v = _mm_unpacklo_epi64(a, b);
+        auto safe = [](__m128i v) noexcept {
             const auto ctrl = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(31)), v);
             const auto special = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
                                                _mm_cmpeq_epi8(v, _mm_set1_epi8('\\')));
-            if (CHTTP_LIKELY(!_mm_movemask_epi8(_mm_or_si128(ctrl, special)))) {
+            return !_mm_movemask_epi8(_mm_or_si128(ctrl, special));
+        };
+        // Load overlapping ends, never crossing either span. Duplicate
+        // the 8-byte probe so unused zero lanes cannot look like controls.
+        if (len >= 4 && len < 8 && cap_ - pos_ >= len + 2) {
+            std::uint32_t a, b;
+            std::memcpy(&a, data, 4);
+            std::memcpy(&b, data + len - 4, 4);
+            const auto v = _mm_unpacklo_epi32(_mm_cvtsi32_si128(a), _mm_cvtsi32_si128(b));
+            if (CHTTP_LIKELY(safe(_mm_unpacklo_epi64(v, v)))) {
+                char* out = dst_ + pos_;
+                out[0] = '"';
+                std::memcpy(out + 1, &a, 4);
+                std::memcpy(out + len - 3, &b, 4);
+                out[len + 1] = '"';
+                pos_ += len + 2;
+                return;
+            }
+        } else if (len >= 8 && len <= 16 && cap_ - pos_ >= len + 2) {
+            const auto a = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data));
+            const auto b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data + len - 8));
+            if (CHTTP_LIKELY(safe(_mm_unpacklo_epi64(a, b)))) {
                 char* out = dst_ + pos_;
                 out[0] = '"';
                 _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 1), a);
@@ -349,7 +365,15 @@ private:
                         char esc[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xF], kHex[c & 0xF]};
                         put_raw(esc, 6);
                     } else {
-                        put_char(static_cast<char>(c));
+                        // After an escape, bulk-copy clean runs. Keep dense
+                        // escape sequences on the scalar switch.
+                        if (len - i >= 16) {
+                            const auto run = 1 + simd::find_json_escape_needed(data + i + 1, len - i - 1);
+                            put_raw(data + i, run);
+                            i += run - 1;
+                        } else {
+                            put_char(static_cast<char>(c));
+                        }
                     }
                     break;
             }
