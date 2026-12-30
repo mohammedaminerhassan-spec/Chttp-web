@@ -1171,6 +1171,104 @@ static void remember_headers(Http1Parser::IncrementalState& state, const HttpReq
     }
 }
 
+CHTTP_NOINLINE void HttpServer::retry_body(Worker* w, std::size_t body_cap, std::size_t blen) noexcept {
+    auto& resp = w->resp_scratch;
+    // Reuse uninitialized worker storage. send_large owns
+    // any unsent bytes before this storage is reused.
+    auto& scratch = w->writer_scratch;
+    if (body_cap < Worker::kScratchLimit && blen <= Worker::kScratchLimit) {
+        if (!scratch.data()) scratch = RawBuf<char>(Worker::kScratchLimit);
+        if (scratch.data()) resp.materialize_writer(scratch.data(), scratch.size());
+    }
+    if (resp.body_writer) resp.retry_writer(body_cap, blen);
+}
+
+CHTTP_NOINLINE void HttpServer::save_incomplete(Connection* conn, std::string_view view,
+                                                std::size_t offset, std::size_t consumed) noexcept {
+    auto* w = conn->worker;
+    const auto& req = w->req_scratch;
+    const auto max_body = cfg_.max_body_size;
+    const bool headers_complete = consumed != 0;
+    if (headers_complete) {
+        if (CHTTP_UNLIKELY(consumed > cfg_.max_header_size)) {
+            char err_buf[256];
+            Http1Builder b(err_buf, sizeof(err_buf));
+            auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
+            write_or_queue(conn, resp_sv.data(), resp_sv.size());
+            conn->state = ConnState::Closing;
+            return;
+        }
+    }
+
+    // Reject oversized bodies before sending 100 Continue.
+    if (CHTTP_UNLIKELY(req.content_length > max_body)) {
+        char err_buf[256];
+        Http1Builder b(err_buf, sizeof(err_buf));
+        auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
+        write_or_queue(conn, resp_sv.data(), resp_sv.size());
+        conn->state = ConnState::Closing;
+        return;
+    }
+
+    // RFC 9110 §10.1.1: answer Expect: 100-continue as soon as the
+    // header has been parsed so the client can send the body now.
+    if (headers_complete && !conn->expect_continue_sent) {
+        const std::string_view exp = req.get_header("Expect");
+        if (!exp.empty() && simd::eq_icase(exp, "100-continue")) {
+            static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            write_or_queue(conn, k100, sizeof(k100) - 1);
+            conn->expect_continue_sent = true;
+        }
+    }
+    // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
+    const std::size_t cap = headers_complete
+        ? (max_body > (std::numeric_limits<std::size_t>::max)() - cfg_.max_header_size
+               ? (std::numeric_limits<std::size_t>::max)()
+               : max_body + cfg_.max_header_size)
+        : cfg_.max_header_size;
+    if (CHTTP_UNLIKELY(view.size() > cap)) {
+        char err_buf[256];
+        Http1Builder b(err_buf, sizeof(err_buf));
+        const int code = headers_complete ? 413 : 431;
+        auto resp_sv = b.build_response(code, "text/plain",
+                                        code == 431 ? "Request Header Fields Too Large" : "Payload Too Large",
+                                        false);
+        write_or_queue(conn, resp_sv.data(), resp_sv.size());
+        conn->state = ConnState::Closing;
+        return;
+    }
+    // Wait for the next input before parsing fragmented headers.
+    // For a split body, the validated offsets survive buffer growth.
+    if (!conn->inc && !req.chunked && consumed <= UINT32_MAX) {
+        conn->inc = w->acquire_inc_state();
+        if (conn->inc) {
+            conn->inc->reset();
+            if (headers_complete) remember_headers(*conn->inc, req, view.data(), consumed);
+        }
+    }
+    if (!conn->partial_rx) {
+        if (over_budget(w->partial_bytes, view.size(), cfg_.max_total_partial_bytes)) {
+            conn->state = ConnState::Closing;
+            return;
+        }
+        conn->partial_rx = w->acquire_partial_buf();
+        if (!conn->partial_rx) {
+            conn->state = ConnState::Closing;
+            return;
+        }
+        conn->partial_rx->assign(view.data(), view.size());
+        w->partial_bytes += conn->partial_rx->size();
+        conn->request_start_ms = w->now_ms ? w->now_ms : steady_now_ms();
+    } else if (offset > 0) {
+        const std::size_t before = conn->partial_rx->size();
+        conn->partial_rx->erase(0, offset);
+        w->partial_bytes -= (before - conn->partial_rx->size());
+    }
+    arm_request_timer(conn, headers_complete);
+    if (!conn->inc && headers_complete && req.content_length <= SIZE_MAX - consumed)
+        conn->total_len_cached = consumed + req.content_length;
+}
+
 void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t len) noexcept {
     Worker* w = conn->worker;
     std::size_t offset = 0;
@@ -1292,93 +1390,9 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
             pr = Http1Parser::parse_request_progress(view, req, consumed);
         }
 
-        if (pr == ParseResult::Incomplete) {
-            const bool headers_complete = consumed != 0;
-            if (headers_complete) {
-                if (CHTTP_UNLIKELY(consumed > cfg_.max_header_size)) {
-                    char err_buf[256];
-                    Http1Builder b(err_buf, sizeof(err_buf));
-                    auto resp_sv = b.build_response(431, "text/plain", "Request Header Fields Too Large", false);
-                    flush_cork();
-                    write_or_queue(conn, resp_sv.data(), resp_sv.size());
-                    conn->state = ConnState::Closing;
-                    return;
-                }
-            }
-
-            // Reject oversized bodies before sending 100 Continue.
-            if (CHTTP_UNLIKELY(req.content_length > max_body)) {
-                char err_buf[256];
-                Http1Builder b(err_buf, sizeof(err_buf));
-                auto resp_sv = b.build_response(413, "text/plain", "Payload Too Large", false);
-                flush_cork();
-                write_or_queue(conn, resp_sv.data(), resp_sv.size());
-                conn->state = ConnState::Closing;
-                return;
-            }
-
-            // RFC 9110 §10.1.1: answer Expect: 100-continue as soon as the
-            // header has been parsed so the client can send the body now.
-            if (headers_complete && !conn->expect_continue_sent) {
-                const std::string_view exp = req.get_header("Expect");
-                if (!exp.empty() && simd::eq_icase(exp, "100-continue")) {
-                    flush_cork();
-                    static constexpr char k100[] = "HTTP/1.1 100 Continue\r\n\r\n";
-                    write_or_queue(conn, k100, sizeof(k100) - 1);
-                    conn->expect_continue_sent = true;
-                }
-            }
-            // Enforce max_header_size when headers aren't terminated yet (slowloris guard).
-            const std::size_t cap = headers_complete
-                ? (max_body > (std::numeric_limits<std::size_t>::max)() - cfg_.max_header_size
-                       ? (std::numeric_limits<std::size_t>::max)()
-                       : max_body + cfg_.max_header_size)
-                : cfg_.max_header_size;
-            if (CHTTP_UNLIKELY(view.size() > cap)) {
-                char err_buf[256];
-                Http1Builder b(err_buf, sizeof(err_buf));
-                const int code = headers_complete ? 413 : 431;
-                auto resp_sv = b.build_response(code, "text/plain",
-                                                code == 431 ? "Request Header Fields Too Large" : "Payload Too Large",
-                                                false);
-                flush_cork();
-                write_or_queue(conn, resp_sv.data(), resp_sv.size());
-                conn->state = ConnState::Closing;
-                return;
-            }
-            // Wait for the next input before parsing fragmented headers.
-            // For a split body, the validated offsets survive buffer growth.
-            if (!conn->inc && !req.chunked && consumed <= UINT32_MAX) {
-                conn->inc = w->acquire_inc_state();
-                if (conn->inc) {
-                    conn->inc->reset();
-                    if (headers_complete) remember_headers(*conn->inc, req, view.data(), consumed);
-                }
-            }
-            if (!conn->partial_rx) {
-                if (over_budget(w->partial_bytes, view.size(), cfg_.max_total_partial_bytes)) {
-                    flush_cork();
-                    conn->state = ConnState::Closing;
-                    return;
-                }
-                conn->partial_rx = w->acquire_partial_buf();
-                if (!conn->partial_rx) {
-                    flush_cork();
-                    conn->state = ConnState::Closing;
-                    return;
-                }
-                conn->partial_rx->assign(view.data(), view.size());
-                w->partial_bytes += conn->partial_rx->size();
-                conn->request_start_ms = w->now_ms ? w->now_ms : steady_now_ms();
-            } else if (offset > 0) {
-                const std::size_t before = conn->partial_rx->size();
-                conn->partial_rx->erase(0, offset);
-                w->partial_bytes -= (before - conn->partial_rx->size());
-            }
+        if (CHTTP_UNLIKELY(pr == ParseResult::Incomplete)) {
             flush_cork();
-            arm_request_timer(conn, headers_complete);
-            if (!conn->inc && headers_complete && req.content_length <= SIZE_MAX - consumed)
-                conn->total_len_cached = consumed + req.content_length;
+            if (conn->state == ConnState::Http) save_incomplete(conn, view, offset, consumed);
             return;
         }
 
@@ -1720,14 +1734,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                         std::size_t blen = 0;
                         resp.body_writer(resp.body_writer_ctx, body_dst, body_cap, blen);
                         if (CHTTP_UNLIKELY(blen > body_cap)) {
-                            // Reuse uninitialized worker storage. send_large owns
-                            // any unsent bytes before this storage is reused.
-                            auto& scratch = w->writer_scratch;
-                            if (body_cap < Worker::kScratchLimit && blen <= Worker::kScratchLimit) {
-                                if (!scratch.data()) scratch = RawBuf<char>(Worker::kScratchLimit);
-                                if (scratch.data()) resp.materialize_writer(scratch.data(), scratch.size());
-                            }
-                            if (resp.body_writer) resp.retry_writer(body_cap, blen);
+                            retry_body(w, body_cap, blen);
                             full_body = body = resp.body();
                         } else {
                             // Zero-temp fast path for the overwhelmingly common
