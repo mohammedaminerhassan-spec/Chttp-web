@@ -36,8 +36,6 @@ constexpr std::size_t wire_limit(const ServerConfig& cfg) noexcept {
 }
 thread_local HttpServer* current_server = nullptr;
 constexpr std::uint32_t kClientRead = kEvRead | kEvReadClosed;
-constexpr std::size_t saturated_add(std::size_t a, std::size_t b) noexcept { return b > (std::numeric_limits<std::size_t>::max)() - a ? (std::numeric_limits<std::size_t>::max)() : a + b; }
-constexpr bool exceeds_limit(std::size_t used, std::size_t added, std::size_t limit) noexcept { return used > limit || added > limit - used; }
 
 // 2-digit decimal LUT for ultra-fast Content-Length formatting (0..99).
 inline constexpr char kDigits2[201] =

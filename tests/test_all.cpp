@@ -2242,12 +2242,12 @@ static void test_server_header_and_ws_cork() {
     const std::string base = "http://127.0.0.1:" + std::to_string(port);
     auto r1 = client.get(base + "/pt");
     CHECK(r1.ok && r1.status_code == 200 && r1.body == "Hello, World!");
-    CHECK(r1.get_header("Server") == "Chttp");
+    CHECK(r1.raw_headers.find("\r\nServer: Chttp\r\n") != std::string::npos);
 
     auto r2 = client.get(base + "/custom");
     CHECK(r2.ok && r2.status_code == 200 && r2.body == "ok");
-    CHECK(r2.get_header("X-Custom") == "1");
-    CHECK(r2.get_header("Server").empty());
+    CHECK(r2.raw_headers.find("\r\nX-Custom: 1\r\n") != std::string::npos);
+    CHECK(r2.raw_headers.find("\r\nServer: ") == std::string::npos);
 
     // Batched WebSocket frames in one send() should all echo back in order.
     TcpSocket raw = TcpSocket::connect_tcp("127.0.0.1", port, 3000, false);
