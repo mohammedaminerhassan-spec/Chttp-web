@@ -11,14 +11,16 @@ case "$1" in
     cmake --build build --parallel 3
     cp build/bench_chttp out/Chttp ;;
   uWebSockets)
-    sudo apt-get install -y rapidjson-dev
+    sudo apt-get install -y rapidjson-dev lld
     git clone --depth 1 --branch v20.51.0 https://github.com/uNetworking/uWebSockets.git uws
     git -C uws submodule update --init --depth 1 uSockets
     make -C uws/uSockets -j3 CC=clang
-    clang++ -std=c++20 -O3 -DUWS_NO_ZLIB -DLIBUS_NO_SSL -Iuws/src -Iuws/uSockets/src uwebsockets.cpp uws/uSockets/uSockets.a -pthread -o out/uWebSockets ;;
+    clang++ -flto -fuse-ld=lld -std=c++20 -O3 -DUWS_NO_ZLIB -DLIBUS_NO_SSL -Iuws/src -Iuws/uSockets/src uwebsockets.cpp uws/uSockets/uSockets.a -pthread -o out/uWebSockets ;;
   Cinatra)
     sudo apt-get install -y rapidjson-dev libasio-dev
-    git clone --depth 1 https://github.com/qicosmos/cinatra.git cin
+    git init -q cin
+    git -C cin fetch --depth 1 https://github.com/qicosmos/cinatra.git fe63c0d8e7876f69b7e465a3181e3eda8121bbfd
+    git -C cin checkout -q FETCH_HEAD
     git -C cin rev-parse HEAD
     g++ -O3 -std=c++20 -Icin/include -Icin/include/cinatra/ylt -Icin/include/cinatra/ylt/standalone cinatra.cpp -pthread -lz -lssl -lcrypto -o out/Cinatra ;;
   H2O)
@@ -30,10 +32,17 @@ case "$1" in
     cmake -G Ninja -S dg -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_CTL=OFF -DBUILD_EXAMPLES=OFF -DBUILD_ORM=OFF -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DBUILD_DOC=OFF -DBUILD_BROTLI=OFF -DCMAKE_INSTALL_PREFIX="$PWD/sdk"
     cmake --build build --parallel 3
     cmake --install build
-    printf '%s\n' 'cmake_minimum_required(VERSION 3.16)' 'project(bench CXX)' 'find_package(Drogon CONFIG REQUIRED)' 'add_executable(Drogon drogon.cpp)' 'target_link_libraries(Drogon PRIVATE Drogon::Drogon)' > CMakeLists.txt
-    cmake -S . -B app -DCMAKE_PREFIX_PATH="$PWD/sdk" -DCMAKE_BUILD_TYPE=Release
+    printf '%s\n' 'cmake_minimum_required(VERSION 3.16)' 'project(bench CXX)' 'find_package(Drogon CONFIG REQUIRED)' 'set(CMAKE_CXX_STANDARD 20)' 'add_executable(Drogon drogon.cpp)' 'target_link_libraries(Drogon PRIVATE Drogon::Drogon)' > CMakeLists.txt
+    cmake -S . -B app -DCMAKE_CXX_STANDARD=20 -DCMAKE_PREFIX_PATH="$PWD/sdk" -DCMAKE_BUILD_TYPE=Release
     cmake --build app
     cp app/Drogon out/ ;;
+  Ntex)
+    cargo build --release --manifest-path ntex/Cargo.toml
+    cp ntex/target/release/champion-ntex out/Ntex ;;
+  Vertx)
+    mkdir -p out/Vertx
+    mvn -q -f vertx/pom.xml dependency:copy-dependencies -DoutputDirectory="$PWD/out/Vertx"
+    javac --release 17 -cp 'out/Vertx/*' -d out/Vertx vertx/Server.java ;;
   Actix)
     cargo build --release --manifest-path ../actix/Cargo.toml
     cp ../actix/target/release/bench_actix out/Actix ;;

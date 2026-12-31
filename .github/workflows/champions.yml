@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        entry: [Chttp, uWebSockets, H2O, Cinatra, Drogon, May, Actix, Hyper, Axum, Go, Kestrel]
+        entry: [Chttp, uWebSockets, H2O, Cinatra, Drogon, May, Actix, Hyper, Axum, Go, Kestrel, Vertx, Ntex]
     steps:
       - uses: actions/checkout@v5
         with:

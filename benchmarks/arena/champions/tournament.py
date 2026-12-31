@@ -14,7 +14,7 @@ OUT = Path("results")
 OUT.mkdir(exist_ok=True)
 GO = ["fasthttp", "Fiber", "Gin", "net-http"]
 NAMES = ["Chttp", "H2O", "May", "Drogon", "uWebSockets", "Cinatra",
-         "Actix", "Hyper", "Axum", "Kestrel", *GO]
+         "Actix", "Hyper", "Axum", "Kestrel", "Vertx", "Ntex", *GO]
 CASES = [("plaintext", 1), ("json", 1), ("plaintext", 16), ("json", 16)]
 results, unavailable = {}, {}
 summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
@@ -30,7 +30,19 @@ def read_one(f, path):
     kind = "application/json" if path == "json" else "text/plain"
     if headers.get_content_type() != kind or not headers.get("Content-Type"):
         raise ValueError(str(headers))
-    body = f.read(int(headers["Content-Length"]))
+    if headers.get("Transfer-Encoding","").lower() == "chunked":
+        chunks = []
+        while True:
+            size = int(f.readline().split(b";")[0], 16)
+            if not size:
+                http.client.parse_headers(f)
+                break
+            chunks.append(f.read(size))
+            if f.read(2) != b"\r\n":
+                raise ValueError("invalid chunk terminator")
+        body = b"".join(chunks)
+    else:
+        body = f.read(int(headers["Content-Length"]))
     if body != (b'{"message":"Hello, World!"}' if path == "json" else b"Hello, World!"):
         raise ValueError(repr(body[:100]))
     return headers
@@ -49,12 +61,14 @@ def probe(port):
                 headers = read_one(f, path)
             return list(headers.keys())
 
-def load(port, path, depth, seconds):
-    cmd = ["wrk", "-t2", "-c96", f"-d{seconds}s", "--latency"]
-    if depth > 1:
+def load(port, path, depth, seconds, conns=96):
+    cmd = ["wrk", "-t2", f"-c{conns}", f"-d{seconds}s", "--latency"]
+    if path == "mixed":
+        cmd += ["-s", "mixed.lua"]
+    elif depth > 1:
         cmd += ["-s","../pipeline.lua"]
     cmd += [f"http://127.0.0.1:{port}/{path}"]
-    if depth > 1:
+    if depth > 1 and path != "mixed":
         cmd += ["--", "/"+path, str(depth)]
     out = sp.check_output(cmd, text=True, stderr=sp.STDOUT, timeout=seconds+12)
     if "Socket errors:" in out or "Non-2xx" in out:
@@ -70,7 +84,9 @@ def trial(name, stage, idx, seconds):
     port = 18200 + idx
     exe = Path("bin") / ("Go" if name in GO else name)
     cmd = [str(exe)]
-    if name == "Kestrel":
+    if name == "Vertx":
+        cmd = ["java","-XX:ActiveProcessorCount=2","-cp","bin/Vertx:bin/Vertx/*","Server"]
+    elif name == "Kestrel":
         cmd = ["dotnet", str(exe / "Kestrel.dll")]
     else:
         exe.chmod(0o755)
@@ -82,7 +98,7 @@ def trial(name, stage, idx, seconds):
     with tag.with_suffix(".log").open("w") as log:
         proc = sp.Popen(cmd,env=env,stdout=log,stderr=log)
         try:
-            for attempt in range(100):
+            for attempt in range(180):
                 if proc.poll() is not None:
                     raise RuntimeError(tag.with_suffix(".log").read_text()[-350:])
                 try:
@@ -92,16 +108,26 @@ def trial(name, stage, idx, seconds):
                     time.sleep(.08)
             else:
                 raise RuntimeError("startup timeout")
-            load(port,"json",1,1)
+            load(port,"plaintext",16,1)
+            load(port,"json",1,2)
             row = []
-            for path, depth in CASES:
-                raw = load(port,path,depth,seconds)
+            cases = [(path,depth,96) for path,depth in CASES]
+            if stage.startswith("Final") or stage == "Profile":
+                cases.extend([("mixed",16,96),("json",1,8)])
+            for path, depth, conns in cases:
+                def ticks():
+                    stat = Path(f"/proc/{proc.pid}/stat").read_text().split()
+                    return int(stat[13])+int(stat[14])
+                before = ticks()
+                raw = load(port,path,depth,seconds,conns)
+                elapsed = (ticks()-before)/os.sysconf("SC_CLK_TCK")
+                count = int(re.search(r"(\d+) requests in",raw)[1])
                 log.write(raw)
                 rate = float(re.search(r"Requests/sec:\s+([\d.]+)",raw)[1])
                 if rate <= 0 or proc.poll() is not None:
                     raise RuntimeError("no completions or exited")
                 row.append([rate,micros(re.search(r"Latency\s+(\S+)",raw)[1]),
-                            micros(re.search(r"99%\s+(\S+)",raw)[1])])
+                            micros(re.search(r"99%\s+(\S+)",raw)[1]),round(1e9*elapsed/count)])
             rss = int(re.search(r"VmHWM:\s+(\d+)",Path(f"/proc/{proc.pid}/status").read_text())[1])
             data = dict(row=row,rss=rss,headers=headers)
             tag.with_suffix(".json").write_text(json.dumps(data))
@@ -122,6 +148,10 @@ def rank(pool, label):
             values = [s["row"][i][j] for s in samples]
             return round(st.median(values)) if all(values) else None
         rates = [med(i,0) for i in range(4)]
+        if label == "Final":
+            print("PROFILE", name, "mixed16 RPS/mean", med(4,0), med(4,1),
+                  "8conns JSON RPS/mean/p99", med(5,0), med(5,1), med(5,2),
+                  "CPU ns/req", [med(i,3) for i in range(6)])
         rows[name] = dict(rates=rates,score=st.geometric_mean(rates),
                           mean=[med(i,1) for i in range(4)],p99=[med(i,2) for i in range(4)],
                           peak=max(s["rss"] for s in samples))
@@ -156,6 +186,8 @@ report("Top five by geometric mean of four median RPS values qualify. Two 2s hea
 random.Random(89).shuffle(NAMES)
 qualified = run(NAMES,2,2,"Qualifying")
 final = run(qualified[:5],3,4,"Final")
+if "Chttp" in qualified[5:]:
+    trial("Chttp","Profile",99,4)
 report("Outside top five: " + ", ".join(qualified[5:]))
 report("Unranked (missing, invalid or interrupted): " + ", ".join(unavailable))
 (OUT/"unranked.json").write_text(json.dumps(unavailable,indent=2))
