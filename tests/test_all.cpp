@@ -1833,6 +1833,54 @@ static void test_http_header_size_one_read() {
     CHECK(rest.empty());
 }
 
+static void test_pipeline_response_changes() {
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.threads = 1;
+    cfg.send_server_header = true;
+    HttpServer server(cfg);
+    server.router().get("/vary", [](const HttpRequest&, Response& res) {
+        static thread_local unsigned index = 0;
+        ++index;
+        if (index == 5) {
+            res.text("changed", 201);
+            res.extra_headers.push_back({"X-Changed", "yes"});
+            return;
+        }
+        res.json_write([](void*, char* dst, std::size_t cap, std::size_t& out) noexcept {
+            out = index == 3 ? 100 : index == 4 ? 9 : 23;
+            if (out <= cap) std::memset(dst, '0' + index, out);
+        });
+    });
+    CHECK(server.bind() && server.start_async());
+    TcpSocket socket = TcpSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000, false);
+    CHECK(socket.valid());
+    socket.set_recv_timeout_ms(3000);
+    std::string request;
+    for (int i = 0; i < 8; ++i) request += "GET /vary HTTP/1.1\r\nHost: x\r\n\r\n";
+    std::size_t sent = 0;
+    CHECK(socket.send_all_blocking(reinterpret_cast<const std::uint8_t*>(request.data()),
+                                   request.size(), sent));
+    std::string wire;
+    for (int i = 1; i <= 8; ++i) {
+        HttpResponseView response;
+        std::size_t used = 0;
+        while (Http1Parser::parse_response(wire, response, used) == ParseResult::Incomplete) {
+            std::uint8_t buf[512];
+            std::size_t n = 0;
+            if (socket.recv_some(buf, sizeof(buf), n) != IoResult::Ok || !n) break;
+            wire.append(reinterpret_cast<const char*>(buf), n);
+        }
+        CHECK(used > 0 && response.status_code == (i == 5 ? 201 : 200));
+        CHECK(response.get_header("X-Changed") == (i == 5 ? "yes" : ""));
+        CHECK(response.body == (i == 5 ? "changed" : std::string(i == 3 ? 100 : i == 4 ? 9 : 23, '0' + i)));
+        wire.erase(0, used);
+    }
+    CHECK(wire.empty());
+    server.stop();
+}
+
 static void test_static_files_and_middleware() {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -2366,6 +2414,7 @@ int main() {
     test_http_client_features();
     test_accept_after_pool_free();
     test_read_backpressure();
+    test_pipeline_response_changes();
     test_static_files_and_middleware();
     test_server_header_and_ws_cork();
 

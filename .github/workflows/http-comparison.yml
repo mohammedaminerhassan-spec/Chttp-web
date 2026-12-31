@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: 'bac9c67c026254f6f4dfcbe2006d5c91b719be33'
+        default: '61084732312505ec30fd9abce659fb783b67e1e8'
 
 permissions:
   contents: read
@@ -80,7 +80,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || 'bac9c67c026254f6f4dfcbe2006d5c91b719be33' }}
+      BASELINE: ${{ inputs.baseline || '61084732312505ec30fd9abce659fb783b67e1e8' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -116,7 +116,7 @@ jobs:
           set -euo pipefail
           echo "$(nproc) CPUs, $(lscpu | awk -F: '/Model name/ {print $2; exit}')" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Baseline $BASELINE, candidate $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "Shared host, two wrk threads. Each row is one 3s trial. Layout shows server worker count. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
+          echo "Shared host, two wrk threads. Each row is one 3s trial. Layout shows server worker count. Pipeline and x16 latency is per batch of 16. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
           {
             echo
             echo '| Revision | Workers | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
@@ -127,7 +127,7 @@ jobs:
           run_trial() {
             local version=$1 spin=$2 mode=$3 workers=$4
             local -a opts=()
-            local kinds=(plain-32 plain pipeline json)
+            local kinds=(plain-32 plain pipeline json json-x16)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
             if [[ "$mode" == api ]]; then
               opts+=(API_WORKLOAD=1 HTTP_HEADERS=1)
@@ -195,6 +195,11 @@ jobs:
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
+              if [[ "$kind" == json-x16 ]]; then
+                path=json
+                args=(-s benchmarks/arena/pipeline.lua)
+                script_args=(-- /json)
+              fi
               if [[ "$kind" == large ]]; then path=large; conns=16; fi
               if [[ "$kind" == post ]]; then path=api/123; conns=64; args=(-s "$RUNNER_TEMP/post.lua"); fi
               if [[ "$mode" == routes ]]; then
@@ -217,7 +222,6 @@ jobs:
                 $1 == "Requests/sec:" { rps=$2 }
                 END {
                   if (count <= 0 || rps <= 0 || !mean || !p99) exit 1
-                  if (kind == "pipeline" || kind == "routes-x16") mean=p99="n/a"
                   printf "| %s | %s | %s | %s | %s | %s | %.0f | %s | %s | %.0f | %s |\n", \
                     version, workers, spin, mode, kind, conns, rps, mean, p99, 1e9*ticks/hz/count, peak
                 }' "$RUNNER_TEMP/wrk" | tee -a "$GITHUB_STEP_SUMMARY"
