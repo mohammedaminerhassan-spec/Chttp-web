@@ -5,10 +5,14 @@ on:
     paths-ignore: ['benchmarks/techempower/**', '.github/workflows/techempower.yml', '**.md']
   workflow_dispatch:
     inputs:
+      pgo:
+        description: Compare Release against profile-guided Release on the same source
+        type: boolean
+        default: false
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '9e9b94679d16e456da371c652579938faa692d03'
+        default: '22c838c87b3576ccfad15da47c24a486169b5e34'
 
 permissions:
   contents: read
@@ -78,9 +82,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      BENCH_PGO: ${{ inputs.pgo || contains(github.event.head_commit.message, '[bench-pgo]') }}
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '9e9b94679d16e456da371c652579938faa692d03' }}
+      BASELINE: ${{ inputs.baseline || '22c838c87b3576ccfad15da47c24a486169b5e34' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -89,6 +94,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld ninja-build libssl-dev liburing-dev wrk
+          if [[ "$BENCH_PGO" == true ]]; then
+            major=$(clang -dumpversion | cut -d. -f1)
+            if ! command -v "llvm-profdata-$major" >/dev/null; then
+              sudo apt-get install -y --no-install-recommends "llvm-$major"
+            fi
+            echo "BASELINE=$GITHUB_SHA" >> "$GITHUB_ENV"
+          fi
       - name: Run HTTP and reactor tests with sanitizers
         run: |
           bash -n benchmarks/arena/run_arena.sh
@@ -107,6 +119,10 @@ jobs:
           for version in base candidate; do
             src="$GITHUB_WORKSPACE"
             if [[ "$version" == base ]]; then src="$RUNNER_TEMP/base"; fi
+            if [[ "$version" == candidate && "$BENCH_PGO" == true ]]; then
+              bash benchmarks/arena/chttp/train_clang.sh "$RUNNER_TEMP/$version-build"
+              continue
+            fi
             cmake -S "$src/benchmarks/arena/chttp" -B "$RUNNER_TEMP/$version-build" \
               -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
             cmake --build "$RUNNER_TEMP/$version-build" --parallel
@@ -116,7 +132,10 @@ jobs:
           set -euo pipefail
           echo "$(nproc) CPUs, $(lscpu | awk -F: '/Model name/ {print $2; exit}')" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Baseline $BASELINE, candidate $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "Shared host, two wrk threads. Each row is one 3s trial. Layout shows server worker count. Pipeline latency is per batch (default depth 16). Zero percentiles from wrk are unavailable. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$BENCH_PGO" == true ]]; then
+            echo "Same revision. Base is Release. Candidate is Clang PGO Release." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "Shared host, two wrk threads unless marked load3. Each row is one 3s trial. Layout shows server worker count. Pipeline latency is per batch (default depth 16). Zero percentiles from wrk are unavailable. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
           {
             echo
             echo '| Revision | Workers | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
@@ -129,6 +148,12 @@ jobs:
             local -a opts=()
             local kinds=(plain-32 plain pipeline json json-x16)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
+            local clients=2
+            if [[ "$mode" == load3 ]]; then
+              clients=3
+              opts+=(HTTP_HEADERS=1)
+              kinds=(pipeline json-x16)
+            fi
             if [[ "$mode" == depth ]]; then
               opts+=(HTTP_HEADERS=1)
               kinds=(plain-x32 json-x32 plain-x64 json-x64)
@@ -155,7 +180,7 @@ jobs:
             test "$(cat "$RUNNER_TEMP/body")" = 'Hello, World!'
             kill -0 "$pid"
             test "$(curl -fsS -D "$RUNNER_TEMP/json_headers" "$url/json")" = '{"message":"Hello, World!"}'
-            if [[ "$mode" == headers ]]; then
+            if [[ "$mode" != routes ]]; then
               grep -qi '^Server: Chttp' "$RUNNER_TEMP/headers"
               grep -qi '^Date: ' "$RUNNER_TEMP/headers"
               grep -qi '^Content-Type: text/plain' "$RUNNER_TEMP/headers"
@@ -196,6 +221,7 @@ jobs:
               local -a args=() script_args=()
               local path=plaintext
               local conns=256
+              if [[ "$mode" == load3 ]]; then conns=255; fi
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
@@ -214,7 +240,7 @@ jobs:
               echo "RESULT $version $spin $mode $kind"
               local start_ticks end_ticks peak_kib
               start_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
-              wrk -t2 -c"$conns" -d3s --latency "${args[@]}" "$url/$path" "${script_args[@]}" | tee "$RUNNER_TEMP/wrk"
+              wrk -t"$clients" -c"$conns" -d3s --latency "${args[@]}" "$url/$path" "${script_args[@]}" | tee "$RUNNER_TEMP/wrk"
               end_ticks=$(awk '{print $14 + $15}' "/proc/$pid/stat")
               peak_kib=$(awk '/^VmHWM:/ {print $2}' "/proc/$pid/status")
               if grep -Eq 'Socket errors:|Non-2xx or 3xx' "$RUNNER_TEMP/wrk"; then exit 1; fi
@@ -244,4 +270,5 @@ jobs:
             run_trial "$version" 32 headers "$reduced"
             run_trial "$version" 32 api "$reduced"
             run_trial "$version" 32 depth "$reduced"
+            run_trial "$version" 32 load3 "$reduced"
           done
