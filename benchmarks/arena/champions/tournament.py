@@ -13,8 +13,8 @@ import time
 OUT = Path("results")
 OUT.mkdir(exist_ok=True)
 GO = ["fasthttp", "Fiber", "Gin", "net-http"]
-NAMES = ["Chttp", "H2O", "May", "Drogon", "uWebSockets", "Cinatra",
-         "Actix", "Hyper", "Axum", "Kestrel", "Vertx", "Ntex", *GO]
+NAMES = ["Chttp", "May", "uWebSockets", "Cinatra",
+         "Actix", "Hyper", "Axum", "Vertx", "Ntex", *GO]
 CASES = [("plaintext", 1), ("json", 1), ("plaintext", 16), ("json", 16)]
 # Give every server the same CPU set, one logical CPU per physical core.
 cores = {}

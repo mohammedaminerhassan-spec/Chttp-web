@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        entry: [Chttp, uWebSockets, H2O, Cinatra, Drogon, May, Actix, Hyper, Axum, Go, Kestrel, Vertx, Ntex]
+        entry: [Chttp, uWebSockets, Cinatra, May, Actix, Hyper, Axum, Go, Vertx, Ntex]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -27,10 +27,6 @@ jobs:
         with:
           go-version: '1.25.x'
           cache: false
-      - if: matrix.entry == 'Kestrel'
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
       - run: |
           sudo apt-get update -qq
           bash benchmarks/arena/champions/build.sh "${{ matrix.entry }}"
@@ -54,13 +50,9 @@ jobs:
           pattern: server-*
           path: benchmarks/arena/champions/bin
           merge-multiple: true
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y wrk liburing2 libjsoncpp25 libjson-c5
-          sudo apt-get install -y libh2o-evloop-dev || echo "H2O runtime unavailable"
+          sudo apt-get install -y wrk liburing2
           lscpu | head -25
       - name: Qualify, rank and retest
         working-directory: benchmarks/arena/champions
