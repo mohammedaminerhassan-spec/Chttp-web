@@ -8,7 +8,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '61084732312505ec30fd9abce659fb783b67e1e8'
+        default: 'c984c1c0674e14a8f746e94fab1528c6253afb23'
 
 permissions:
   contents: read
@@ -80,7 +80,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '61084732312505ec30fd9abce659fb783b67e1e8' }}
+      BASELINE: ${{ inputs.baseline || 'c984c1c0674e14a8f746e94fab1528c6253afb23' }}
     steps:
       - uses: actions/checkout@v5
         with:

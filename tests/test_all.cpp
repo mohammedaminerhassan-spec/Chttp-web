@@ -1023,6 +1023,13 @@ static void test_json() {
             if (!writer.overflow()) CHECK(writer.view() == expected);
         }
     };
+    exact(R"({"key":"plain","q\"":"a\\b\n","zero":"a\u0000b"})", [](auto& w) {
+        w.begin_object();
+        w.kv("key", "plain");
+        w.kv("q\"", "a\\b\n");
+        w.kv("zero", std::string_view("a\0b", 3));
+        w.end_object();
+    });
     exact(R"("a\nabcdefghijklmnopqrstuvwxy\t\u0000zz")", [](auto& w) {
         constexpr char mixed[] = "a\nabcdefghijklmnopqrstuvwxy\t\0zz";
         w.val_string(std::string_view(mixed, sizeof(mixed) - 1));
@@ -1858,12 +1865,16 @@ static void test_pipeline_response_changes() {
     CHECK(socket.valid());
     socket.set_recv_timeout_ms(3000);
     std::string request;
-    for (int i = 0; i < 8; ++i) request += "GET /vary HTTP/1.1\r\nHost: x\r\n\r\n";
+    for (int i = 0; i < 8; ++i) {
+        request += "GET /vary HTTP/1.1\r\nHost: x\r\n\r\n";
+        if (i == 5) request += "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n";
+    }
     std::size_t sent = 0;
     CHECK(socket.send_all_blocking(reinterpret_cast<const std::uint8_t*>(request.data()),
                                    request.size(), sent));
     std::string wire;
-    for (int i = 1; i <= 8; ++i) {
+    for (int slot = 1; slot <= 9; ++slot) {
+        const int i = slot > 7 ? slot - 1 : slot;
         HttpResponseView response;
         std::size_t used = 0;
         while (Http1Parser::parse_response(wire, response, used) == ParseResult::Incomplete) {
@@ -1871,6 +1882,11 @@ static void test_pipeline_response_changes() {
             std::size_t n = 0;
             if (socket.recv_some(buf, sizeof(buf), n) != IoResult::Ok || !n) break;
             wire.append(reinterpret_cast<const char*>(buf), n);
+        }
+        if (slot == 7) {
+            CHECK(used > 0 && response.status_code == 404);
+            wire.erase(0, used);
+            continue;
         }
         CHECK(used > 0 && response.status_code == (i == 5 ? 201 : 200));
         CHECK(response.get_header("X-Changed") == (i == 5 ? "yes" : ""));

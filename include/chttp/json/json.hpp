@@ -296,7 +296,23 @@ private:
         pos_ += value.size() + overhead;
     }
 
+    // Only bypass the runtime scanner when the optimizer can prove the
+    // entire span needs no escaping. Bound the compile-time work per call.
+    static constexpr bool plain_short_string(std::string_view sv) noexcept {
+        if (sv.size() > 32) return false;
+        for (unsigned char c : sv) {
+            if (c < 0x20 || c == '"' || c == '\\') return false;
+        }
+        return true;
+    }
+
     CHTTP_FORCE_INLINE void write_escaped_string(std::string_view sv) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        if (__builtin_constant_p(plain_short_string(sv)) && plain_short_string(sv)) {
+            write_quoted<false>(sv);
+            return;
+        }
+#endif
         const char* data = sv.data();
         const std::size_t len = sv.size();
 #if defined(__SSE2__)

@@ -1321,62 +1321,73 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 !conn->partial_rx && !conn->pending_tx && !conn->request_timer &&
                 !conn->expect_continue_sent && !conn->tls &&
                 cork_pos + 320 <= std::min(cork_cap, max_pending_tx)) {
-                resp.reset();
-                previous_entry->raw(req, resp);
-                dispatched = true;
-                const int kind = template_kind(resp.content_type);
-                if (kind >= 0 && resp.status_code == 200 && resp.extra_headers.empty() &&
-                    !resp.content_length_override && resp.body_owned.capacity() <= Worker::kScratchLimit) {
-                    auto& tmpl = w->templates[kind][true];
-                    if (tmpl.prefix_len && tmpl.date_sec == date_sec && tmpl.suffix_len == 4 &&
-                        tmpl.server_hdr == cfg_.send_server_header) {
-                        char* dst = w->send_buf.data() + cork_pos;
-                        std::size_t written = 0;
-                        if (!resp.body_writer) {
-                            const auto payload = resp.body();
-                            if (payload.size() == tmpl.full_body_len && payload.size() <= 64) {
-                                if (!cork_pos && consumed == view.size() &&
-                                    tmpl.full_len + payload.size() <= sizeof(tmpl.full_hdr)) {
-                                    copy_small(tmpl.full_hdr + tmpl.full_len, payload.data(), payload.size());
-                                    write_raw_or_queue(conn, tmpl.full_hdr, tmpl.full_len + payload.size());
-                                    ++batch_reqs.n;
-                                    return;
+                // Nothing is sent until the batch ends. Check transport state
+                // once, but validate each request and each generated response.
+                const auto handler = previous_entry->raw;
+                const auto limit = std::min(cork_cap, max_pending_tx);
+                do {
+                    std::size_t written = 0;
+                    resp.reset();
+                    handler(req, resp);
+                    dispatched = true;
+                    const int kind = template_kind(resp.content_type);
+                    if (kind >= 0 && resp.status_code == 200 && resp.extra_headers.empty() &&
+                        !resp.content_length_override && resp.body_owned.capacity() <= Worker::kScratchLimit) {
+                        auto& tmpl = w->templates[kind][true];
+                        if (tmpl.prefix_len && tmpl.date_sec == date_sec && tmpl.suffix_len == 4 &&
+                            tmpl.server_hdr == cfg_.send_server_header) {
+                            char* dst = w->send_buf.data() + cork_pos;
+                            if (!resp.body_writer) {
+                                const auto payload = resp.body();
+                                if (payload.size() == tmpl.full_body_len && payload.size() <= 64) {
+                                    if (!cork_pos && consumed == view.size() &&
+                                        tmpl.full_len + payload.size() <= sizeof(tmpl.full_hdr)) {
+                                        copy_small(tmpl.full_hdr + tmpl.full_len, payload.data(), payload.size());
+                                        write_raw_or_queue(conn, tmpl.full_hdr, tmpl.full_len + payload.size());
+                                        ++batch_reqs.n;
+                                        return;
+                                    }
+                                    copy_prefix_fast(dst, tmpl.full_hdr, tmpl.full_len);
+                                    copy_small(dst + tmpl.full_len, payload.data(), payload.size());
+                                    written = tmpl.full_len + payload.size();
                                 }
-                                copy_prefix_fast(dst, tmpl.full_hdr, tmpl.full_len);
-                                copy_small(dst + tmpl.full_len, payload.data(), payload.size());
-                                written = tmpl.full_len + payload.size();
-                            }
-                        } else if (tmpl.writer_digits == 2) {
-                            const auto header = tmpl.prefix_len + 6;
-                            // Reserve room for a wider length without a second
-                            // serialization if this reply changes size.
-                            const auto available = std::min(cork_cap, max_pending_tx) - cork_pos - header - 20;
-                            char* length = dst + tmpl.prefix_len;
-                            copy_prefix_fast(dst, tmpl.prefix, tmpl.prefix_len);
-                            std::size_t n = 0;
-                            resp.body_writer(resp.body_writer_ctx, dst + header, available, n);
-                            if (n <= available) {
-                                if (n >= 10 && n < 100) {
-                                    std::memcpy(length, kDigits2 + 2 * n, 2);
-                                } else {
-                                    char digits[24];
-                                    const auto end = std::to_chars(digits, digits + sizeof(digits), n).ptr;
-                                    tmpl.writer_digits = static_cast<std::uint8_t>(end - digits);
-                                    std::memmove(length + tmpl.writer_digits + 4, dst + header, n);
-                                    copy_bytes(length, digits, tmpl.writer_digits);
+                            } else if (tmpl.writer_digits == 2) {
+                                const auto header = tmpl.prefix_len + 6;
+                                // Reserve room for a wider length without a second
+                                // serialization if this reply changes size.
+                                const auto available = limit - cork_pos - header - 20;
+                                char* length = dst + tmpl.prefix_len;
+                                copy_prefix_fast(dst, tmpl.prefix, tmpl.prefix_len);
+                                std::size_t n = 0;
+                                resp.body_writer(resp.body_writer_ctx, dst + header, available, n);
+                                if (n <= available) {
+                                    if (n >= 10 && n < 100) {
+                                        std::memcpy(length, kDigits2 + 2 * n, 2);
+                                    } else {
+                                        char digits[24];
+                                        const auto end = std::to_chars(digits, digits + sizeof(digits), n).ptr;
+                                        tmpl.writer_digits = static_cast<std::uint8_t>(end - digits);
+                                        std::memmove(length + tmpl.writer_digits + 4, dst + header, n);
+                                        copy_bytes(length, digits, tmpl.writer_digits);
+                                    }
+                                    std::memcpy(length + tmpl.writer_digits, "\r\n\r\n", 4);
+                                    written = tmpl.prefix_len + tmpl.writer_digits + 4 + n;
                                 }
-                                std::memcpy(length + tmpl.writer_digits, "\r\n\r\n", 4);
-                                written = tmpl.prefix_len + tmpl.writer_digits + 4 + n;
                             }
-                        }
-                        if (written) {
-                            cork_pos += written;
-                            offset += consumed;
-                            ++batch_reqs.n;
-                            continue;
                         }
                     }
-                }
+                    if (!written) break; // generic path owns this response
+                    cork_pos += written;
+                    offset += consumed;
+                    ++batch_reqs.n;
+                    if (offset == len) {
+                        write_raw_or_queue(conn, w->send_buf.data(), cork_pos);
+                        return;
+                    }
+                    dispatched = false;
+                    view.remove_prefix(consumed);
+                } while (limit - cork_pos >= 320 && view.starts_with(previous_get));
+                if (!dispatched) continue;
             }
         } else if (CHTTP_UNLIKELY(conn->inc != nullptr)) {
             w->get_size = 0;
