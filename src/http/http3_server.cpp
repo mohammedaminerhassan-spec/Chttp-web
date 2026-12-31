@@ -137,7 +137,7 @@ struct H3ConnState {
         }
 
         Response resp{};
-        if (const auto* entry = self.router.match(req.method, req.path, req.params)) {
+        if (const auto* entry = self.router.match_entry(req.method, req.path, req.params)) {
             self.router.dispatch(entry, req, resp);
         } else {
             resp.text("Not Found", 404);

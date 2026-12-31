@@ -89,7 +89,7 @@ inline std::array<std::uint64_t, 2> make_process_sip_key() noexcept {
     std::uint64_t v2 = UINT64_C(0x6c7967656e657261) ^ k0;
     std::uint64_t v3 = UINT64_C(0x7465646279746573) ^ k1;
 
-    auto sip_round = [&]() CHTTP_FORCE_INLINE {
+    auto sip_round = [&]() noexcept {
         v0 += v1; v1 = detail::rotl64(v1, 13); v1 ^= v0; v0 = detail::rotl64(v0, 32);
         v2 += v3; v3 = detail::rotl64(v3, 16); v3 ^= v2;
         v0 += v3; v3 = detail::rotl64(v3, 21); v3 ^= v0;
