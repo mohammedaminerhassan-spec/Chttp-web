@@ -44,6 +44,7 @@ struct ServerConfig {
     std::size_t   max_pending_tx  = 4 * 1024 * 1024; // 4 MB read-pause threshold, not a hard memory cap
     int           backlog         = 4096;
     bool          validate_ws_utf8 = true;
+    std::size_t   max_ws_message_size = 0; // zero inherits max_body_size
     std::uint64_t ws_ping_interval_ms = 20000;       // Server WS ping keepalive (0 = off); no pong by next ping -> close
     bool          pin_threads      = false;          // Opt-in CPU pinning (best on isolated/dedicated hosts)
     bool          send_date_header = true;           // RFC 9110 Date header; disable for minimal wire (37 B/resp)

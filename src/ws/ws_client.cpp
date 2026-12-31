@@ -222,7 +222,7 @@ bool WsClient::connect(std::string_view host, std::uint16_t port, std::string_vi
     }
 }
 
-bool WsClient::send_raw_frame(Opcode op, const void* data, std::size_t len) noexcept {
+bool WsClient::send_raw_frame(Opcode op, const void* data, std::size_t len, bool fin) noexcept {
     if (!open_) return false;
     std::uint8_t key[4];
     if (::getrandom(key, sizeof(key), 0) != sizeof(key)) return false;
@@ -231,9 +231,33 @@ bool WsClient::send_raw_frame(Opcode op, const void* data, std::size_t len) noex
         (len > 0 && data == nullptr)) return false;
     const std::size_t need = len + 16;
     if (send_buf_.size() < need) send_buf_.resize(need);
-    const std::size_t flen = encode_frame(send_buf_.data(), send_buf_.size(), op, data, len, true, true, key);
+    const std::size_t flen = encode_frame(send_buf_.data(), send_buf_.size(), op, data, len, fin, true, key);
     if (flen == 0) return false;
     return send_all(send_buf_.data(), flen);
+}
+
+bool WsClient::send_fragments(Opcode op, std::string_view bytes, std::size_t chunk) noexcept {
+    if (!open_ || !chunk) return false;
+    do {
+        const bool last = bytes.size() <= chunk;
+        if (!send_raw_frame(op, bytes.data(), last ? bytes.size() : chunk, last)) {
+            // Never append a new message after a partial frame write.
+            open_ = false;
+            close();
+            return false;
+        }
+        if (last) return true;
+        bytes.remove_prefix(chunk);
+        op = Opcode::Continuation;
+    } while (true);
+}
+
+bool WsClient::send_text_fragmented(std::string_view text, std::size_t chunk) noexcept {
+    return open_ && chunk && validate_utf8(text) && send_fragments(Opcode::Text, text, chunk);
+}
+
+bool WsClient::send_binary_fragmented(std::string_view bytes, std::size_t chunk) noexcept {
+    return send_fragments(Opcode::Binary, bytes, chunk);
 }
 
 bool WsClient::send_text(std::string_view text) noexcept {
@@ -263,7 +287,7 @@ bool WsClient::recv_message(Opcode& out_opcode, std::string& out_payload) noexce
         if (recv_off_ < recv_buf_.size()) {
             Frame f;
             std::size_t consumed = 0;
-            DecodeStatus st = decode_frame(recv_buf_.data() + recv_off_, recv_buf_.size() - recv_off_, f, consumed, true);
+            DecodeStatus st = decode_frame(recv_buf_.data() + recv_off_, recv_buf_.size() - recv_off_, f, consumed, true, kMaxMessageSize - frag.size());
             if (st == DecodeStatus::Error) {
                 close();
                 return false;

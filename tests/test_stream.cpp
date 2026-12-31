@@ -43,6 +43,10 @@ int main() {
     cfg.port = 0;
     const std::string large(1024 * 1024, 'x');
     HttpServer server(cfg);
+    server.router().post("/echo", [](const HttpRequest& q, Response& r) {
+        if (q.get_header("Content-Type") == "application/json") r.json(q.body);
+        else r.text(q.body);
+    });
     server.router().get("/big", [&](const HttpRequest&, Response& r) { r.text(large); });
     server.router().get("/ok", [](const HttpRequest&, Response& r) { r.text("done"); });
     server.router().get("/redirect", [](const HttpRequest&, Response& r) {
@@ -120,5 +124,27 @@ int main() {
     REQUIRE(partial);
     drain();
     REQUIRE(completed == 6 && parts == 1);
+    auto reject = [](Error, ClientResponse) { std::abort(); };
+    REQUIRE(!async.request(HttpMethod::POST, base, "body", "text/plain\r\nX: 1", reject));
+    REQUIRE(!async.request(HttpMethod::HEAD, base, "body", {}, reject));
+    REQUIRE(async.post_json(base + "/echo", std::string(R"({"n":42})"), [&](Error e, ClientResponse r) {
+        REQUIRE(e == Error::none && r.ok && r.body == R"({"n":42})" && r.content_type == "application/json");
+        ++completed;
+    }));
+    drain();
+    REQUIRE(async.request(HttpMethod::HEAD, base + "/ok", {}, {}, [&](Error e, ClientResponse r) {
+        REQUIRE(e == Error::none && r.ok && r.body.empty());
+        ++completed;
+    }));
+    drain();
+    std::string block(300000, 'b');
+    block[42] = '\0';
+    REQUIRE(async.request(HttpMethod::POST, base + "/echo", block, "application/octet-stream",
+                          [&](Error e, ClientResponse r) {
+        REQUIRE(e == Error::none && r.ok && r.body == block);
+        ++completed;
+    }));
+    drain();
+    REQUIRE(completed == 9);
     server.stop();
 }

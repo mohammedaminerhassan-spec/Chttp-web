@@ -1,8 +1,31 @@
+![ChttpWeb](docs/assets/chttpweb.svg)
+
 # Chttp-web
 
 Ultra-high-performance, ultra-low-RAM C++20 networking framework: thread-per-core
 epoll reactor, zero-copy HTTP/1.1 + HTTP/2, WebSockets, TLS, and JSON — designed
 for sub-microsecond hot paths and predictable, lazily-touched memory.
+
+## WebSocket and JSON output
+
+Use `WsClient::send_text_fragmented(text, chunk_bytes)` or
+`send_binary_fragmented(bytes, chunk_bytes)` for one message split into
+masked frames. These calls are synchronous. Set `ServerConfig::max_ws_message_size`
+to bound incoming data across fragments. Zero inherits `max_body_size`.
+Control frames have their own limit.
+
+For repeatable JSON output, pass a stateless encoder to the response writer.
+The server can retry with a larger buffer on overflow.
+
+```cpp
+static void health(chttp::json::JsonWriter& w) noexcept {
+    w.begin_object();
+    w.kv("ready", true);
+    w.end_object();
+}
+// In a route handler with Response& res
+// res.json_write(chttp::json::write_response<health>);
+```
 
 ## Quickstart
 
@@ -85,7 +108,7 @@ fourth constructor parameter to the desired wire limit in bytes (default
 64 MiB, includes chunk framing). HTTP/1 streaming reads at most 16 KiB per
 callback and caps incomplete chunk metadata at 64 KiB.
 
-For concurrent HTTP/1.1 or HTTPS GETs, attach one client to a caller-owned
+For concurrent HTTP/1.1 or HTTPS requests, attach one client to a caller-owned
 Linux event loop. The following example counts bytes without storing the body.
 
 ```cpp
@@ -106,6 +129,13 @@ while (downloads.active()) {
     if (loop.poll_once(10) < 0) return 1;
 }
 ```
+
+Use `post_json(url, body, done)` for JSON or
+`request(method, url, body, content_type, done, sink, timeout_ms)` for GET,
+HEAD, POST, PUT, PATCH, DELETE or OPTIONS. GET and HEAD require an empty body.
+The client copies the body at submission. The wire limit also caps each upload
+body independently. Only GET may retry after a stale pooled connection.
+A transport failure on a write does not tell you whether the peer applied it.
 
 Submit and call `cancel(id)` on the loop thread. An accepted request gets one
 completion, including cancellation, timeout and shutdown. A rejected submission

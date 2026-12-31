@@ -2175,7 +2175,10 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
     while (offset < len && conn->state == ConnState::WebSocket) {
         ws::Frame frame;
         std::size_t consumed = 0;
-        ws::DecodeStatus st = ws::decode_frame(data + offset, len - offset, frame, consumed, true);
+        const auto message_limit = cfg_.max_ws_message_size ? cfg_.max_ws_message_size : cfg_.max_body_size;
+        const std::size_t buffered = conn->ws_frag ? conn->ws_frag->size() : 0;
+        const auto remaining = buffered <= message_limit ? message_limit - buffered : 0;
+        ws::DecodeStatus st = ws::decode_frame(data + offset, len - offset, frame, consumed, true, remaining);
 
         if (st == ws::DecodeStatus::Incomplete) {
             flush_cork();
@@ -2272,8 +2275,8 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
             conn->ws_awaiting_pong = false;
         } else if (frame.opcode == ws::Opcode::Continuation) {
             if (CHTTP_UNLIKELY(conn->ws_frag == nullptr ||
-                               conn->ws_frag->size() > cfg_.max_body_size ||
-                               frame.payload_len > cfg_.max_body_size - conn->ws_frag->size())) {
+                               conn->ws_frag->size() > message_limit ||
+                               frame.payload_len > message_limit - conn->ws_frag->size())) {
                 conn->state = ConnState::Closing;
                 break;
             }
@@ -2293,7 +2296,7 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                 break;
             }
             if (!frame.fin) {
-                if (CHTTP_UNLIKELY(frame.payload_len > cfg_.max_body_size)) {
+                if (CHTTP_UNLIKELY(frame.payload_len > message_limit)) {
                     conn->state = ConnState::Closing;
                     break;
                 }
@@ -2303,7 +2306,7 @@ void HttpServer::process_ws(Connection* conn, std::uint8_t* data, std::size_t le
                     break;
                 }
                 conn->ws_frag_opcode = frame.opcode;
-            } else if (CHTTP_UNLIKELY(frame.payload_len > cfg_.max_body_size ||
+            } else if (CHTTP_UNLIKELY(frame.payload_len > message_limit ||
                                       !deliver(frame.opcode, frame.as_text()))) {
                 conn->state = ConnState::Closing;
                 break;

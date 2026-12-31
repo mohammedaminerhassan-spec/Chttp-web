@@ -199,7 +199,7 @@ std::size_t build_handshake_response(std::string_view sec_websocket_key, char* d
 
 DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
                           Frame& out, std::size_t& consumed,
-                          bool unmask_inplace) noexcept {
+                          bool unmask_inplace, std::size_t data_budget) noexcept {
     consumed = 0;
     if (len > 0 && !buf) return DecodeStatus::Error;
     if (len < 2) return DecodeStatus::Incomplete;
@@ -243,6 +243,8 @@ DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
         pos += 8;
     }
 
+    // Control frames may interrupt a fragmented message, even at its byte limit.
+    if (is_data && payload_len > data_budget) return DecodeStatus::Error;
     if (out.masked) {
         if (len < pos + 4) return DecodeStatus::Incomplete;
         std::memcpy(out.mask_key, buf + pos, 4);

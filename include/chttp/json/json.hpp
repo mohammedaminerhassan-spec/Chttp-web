@@ -403,4 +403,13 @@ private:
     bool        overflow_ = false;
 };
 
+// Adapter for Response::json_write. A stateless encoder can run again if
+// the server has to grow its output buffer. Never publish a truncated value.
+template<void (*Encode)(JsonWriter&) noexcept>
+inline void write_response(void*, char* dst, std::size_t cap, std::size_t& length) noexcept {
+    JsonWriter writer(dst, cap);
+    Encode(writer);
+    length = writer.overflow() ? cap + 1 : writer.size();
+}
+
 } // namespace chttp::json

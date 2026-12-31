@@ -16,7 +16,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '3e51d328acfd661fa21b0a5a13df9434077c1eb1'
+        default: '8280e0adc9f26aa068c85cc73f5d895bd5ecb4d8'
 
 permissions:
   contents: read
@@ -90,7 +90,7 @@ jobs:
       BENCH_PGO: ${{ inputs.pgo || contains(github.event.head_commit.message, '[bench-pgo]') }}
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '3e51d328acfd661fa21b0a5a13df9434077c1eb1' }}
+      BASELINE: ${{ inputs.baseline || '8280e0adc9f26aa068c85cc73f5d895bd5ecb4d8' }}
     steps:
       - uses: actions/checkout@v5
         with:

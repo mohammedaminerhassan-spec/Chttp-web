@@ -35,6 +35,8 @@ public:
 
     bool send_text(std::string_view text) noexcept;
     bool send_binary(const void* data, std::size_t len) noexcept;
+    bool send_text_fragmented(std::string_view text, std::size_t chunk_bytes) noexcept;
+    bool send_binary_fragmented(std::string_view bytes, std::size_t chunk_bytes) noexcept;
     bool send_ping(std::string_view payload = {}) noexcept;
 
     // Receive next application frame (automatically replies to Ping with Pong)
@@ -43,7 +45,8 @@ public:
     void close() noexcept;
 
 private:
-    bool send_raw_frame(Opcode op, const void* data, std::size_t len) noexcept;
+    bool send_raw_frame(Opcode op, const void* data, std::size_t len, bool fin = true) noexcept;
+    bool send_fragments(Opcode op, std::string_view bytes, std::size_t chunk) noexcept;
     bool send_all(const std::uint8_t* data, std::size_t len) noexcept;
     bool flush_tls_out() noexcept;
     IoResult ws_recv(std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept;

@@ -1,4 +1,5 @@
 #pragma once
+#include <utility>
 #include "chttp/core/event_loop.hpp"
 #include "chttp/http/http_client.hpp"
 
@@ -19,10 +20,19 @@ public:
     AsyncHttpClient(const AsyncHttpClient&) = delete;
     AsyncHttpClient& operator=(const AsyncHttpClient&) = delete;
 
-    // Zero means rejected, with no completion. Each accepted GET completes
+    // Zero means rejected, with no completion. Each accepted request completes
     // once, including shutdown. Redirects are returned to the caller.
     [[nodiscard]] Id get(std::string_view url, Completion done, BodySink sink = {},
                          std::uint32_t timeout_ms = 30000);
+    // Body is copied before returning. Only GET may retry on stale keep-alive.
+    [[nodiscard]] Id request(HttpMethod method, std::string_view url, std::string_view body,
+                             std::string_view content_type, Completion done, BodySink sink = {},
+                             std::uint32_t timeout_ms = 30000);
+    [[nodiscard]] Id post_json(std::string_view url, std::string_view json, Completion done,
+                               BodySink sink = {}, std::uint32_t timeout_ms = 30000) {
+        return request(HttpMethod::POST, url, json, "application/json",
+                       std::move(done), std::move(sink), timeout_ms);
+    }
     [[nodiscard]] bool cancel(Id id);
     [[nodiscard]] std::size_t active() const noexcept;
 

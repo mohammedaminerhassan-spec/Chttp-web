@@ -51,6 +51,7 @@ struct AsyncHttpClient::Impl {
         std::size_t flushed = 0;
         bool connecting = false;
         bool reused = false;
+        bool retry_get = false;
         bool in_sink = false;
         bool cancelled = false;
 
@@ -167,9 +168,25 @@ struct AsyncHttpClient::Impl {
         return watch(req);
     }
 
-    Id submit(std::string_view url, Completion done, BodySink sink, std::uint32_t timeout) {
+    Id submit(HttpMethod method, std::string_view url, std::string_view body,
+              std::string_view type, Completion done, BodySink sink, std::uint32_t timeout) {
         if (closing || !mailbox_handle || requests.size() >= capacity || !done ||
             !timeout || url.size() > 65536) return 0;
+        switch (method) {
+            case HttpMethod::GET:
+            case HttpMethod::HEAD:
+                if (!body.empty()) return 0;
+                break;
+            case HttpMethod::POST:
+            case HttpMethod::PUT:
+            case HttpMethod::PATCH:
+            case HttpMethod::DELETE_:
+            case HttpMethod::OPTIONS:
+                break;
+            default: return 0;
+        }
+        if (body.size() > limit || type.size() > 8192 ||
+            !Http1Parser::valid_response_field({"Content-Type", type})) return 0;
         auto target = HttpClient::parse_url(url);
         if (!target.valid || !target.port) return 0;
         if (target.tls && !tls.valid() && !tls.init_client(true, false)) return 0;
@@ -185,9 +202,13 @@ struct AsyncHttpClient::Impl {
         if (host.find(':') != host.npos) host = "[" + host + "]";
         if (req.url.port != (req.url.tls ? 443 : 80)) host += ":" + std::to_string(req.url.port);
         req.channel.origin = (req.url.tls ? "https://" : "http://") + host;
-        req.wire.resize(host.size() + req.url.path.size() + 128);
+        req.retry_get = method == HttpMethod::GET;
+        req.reader.head_only = method == HttpMethod::HEAD;
+        const auto overhead = host.size() + req.url.path.size() + type.size() + 160;
+        if (body.size() > req.wire.max_size() - overhead) return 0;
+        req.wire.resize(overhead + body.size());
         Http1Builder builder(req.wire.data(), req.wire.size());
-        auto bytes = builder.build_request(HttpMethod::GET, req.url.path, host);
+        auto bytes = builder.build_request(method, req.url.path, host, body, type);
         if (bytes.empty()) return 0;
         req.wire.resize(bytes.size());
         req.timer = loop.timers().schedule(timeout, expire, &req, steady_now_ms());
@@ -211,7 +232,7 @@ struct AsyncHttpClient::Impl {
     // The GET is idempotent. A stale pooled socket can only be retried
     // before receiving the first response byte, under the original timer.
     void transport_error(Request& req) {
-        if (req.reused && !req.reader.started) {
+        if (req.retry_get && req.reused && !req.reader.started) {
             loop.remove_handle(req.handle);
             req.handle = 0;
             req.reused = false;
@@ -293,7 +314,8 @@ struct AsyncHttpClient::Impl {
                     status = ssl->do_handshake();
                 } else if (req.sent < req.wire.size()) {
                     auto* data = reinterpret_cast<const std::uint8_t*>(req.wire.data() + req.sent);
-                    status = ssl->write(data, req.wire.size() - req.sent, n);
+                    status = ssl->write(data, std::min<std::size_t>(16384, req.wire.size() - req.sent), n);
+                    budget -= std::min(budget, n);
                     req.sent += n;
                     n = 0;
                 } else {
@@ -319,12 +341,17 @@ struct AsyncHttpClient::Impl {
                 }
                 if (!n) continue;
             } else {
-                auto result = write_pending(channel.socket, req.wire, req.sent);
+                // A large upload must yield to other sockets on this loop.
+                const auto end = req.sent + std::min(budget, req.wire.size() - req.sent);
+                const auto before = req.sent;
+                auto result = write_pending(channel.socket, std::string_view(req.wire).substr(0, end), req.sent);
+                budget -= req.sent - before;
                 if (result == IoResult::WouldBlock) {
                     wait_for(req, true);
                     return;
                 }
                 if (result != IoResult::Ok) return transport_error(req);
+                if (!budget) break;
                 result = channel.socket.recv_some(block, std::min(sizeof(block), budget), n);
                 if (result == IoResult::WouldBlock) {
                     wait_for(req, false);
@@ -361,7 +388,13 @@ AsyncHttpClient::~AsyncHttpClient() = default;
 
 AsyncHttpClient::Id AsyncHttpClient::get(std::string_view url, Completion done, BodySink sink,
                                          std::uint32_t timeout_ms) {
-    return impl_->submit(url, std::move(done), std::move(sink), timeout_ms);
+    return request(HttpMethod::GET, url, {}, {}, std::move(done), std::move(sink), timeout_ms);
+}
+
+AsyncHttpClient::Id AsyncHttpClient::request(HttpMethod method, std::string_view url,
+                                             std::string_view body, std::string_view type,
+                                             Completion done, BodySink sink, std::uint32_t timeout_ms) {
+    return impl_->submit(method, url, body, type, std::move(done), std::move(sink), timeout_ms);
 }
 
 bool AsyncHttpClient::cancel(Id id) {

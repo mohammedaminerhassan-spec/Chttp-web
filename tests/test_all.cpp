@@ -1056,6 +1056,16 @@ static void test_json() {
         }
     }
     std::size_t calls = 0;
+    Response encoded;
+    encoded.json_write(json::write_response<+[](json::JsonWriter& w) noexcept {
+        w.begin_object();
+        w.kv("line", "a\nb");
+        w.end_object();
+    }>);
+    char tiny[2];
+    encoded.materialize_writer(tiny, sizeof(tiny));
+    CHECK(encoded.body() == R"({"line":"a\nb"})");
+
     Response retry_resp;
     retry_resp.json_write([](void* ctx, char* dst, std::size_t cap, std::size_t& out) noexcept {
         ++*static_cast<std::size_t*>(ctx);
@@ -2184,11 +2194,28 @@ static void test_ws_live_and_broadcast() {
 
     ws::WsClient client(3000);
     CHECK(client.connect("127.0.0.1", port, "/ws"));
+    {
+        std::uint8_t declared[] = {0x82, 0xfe, 0x01, 0x00};
+        ws::Frame decoded{};
+        std::size_t used = 0;
+        CHECK(ws::decode_frame(declared, 4, decoded, used, true, 255) == ws::DecodeStatus::Error);
+        CHECK(ws::decode_frame(declared, 4, decoded, used, true, 256) == ws::DecodeStatus::Incomplete);
+        std::uint8_t ping_wire[] = {0x89, 1, 'a'};
+        CHECK(ws::decode_frame(ping_wire, 3, decoded, used, false, 0) == ws::DecodeStatus::Complete);
+    }
     CHECK(client.send_text("salam"));
     ws::Opcode rop = ws::Opcode::Binary;
     std::string rmsg;
     CHECK(client.recv_message(rop, rmsg));
     CHECK(rop == ws::Opcode::Text && rmsg == "echo:salam");
+    CHECK(!client.send_text_fragmented("ignored", 0));
+    CHECK(!client.send_text_fragmented("\xff", 1));
+    const std::string utf = "x\xe2\x82\xac";
+    CHECK(client.send_text_fragmented(utf, 2));
+    CHECK(client.recv_message(rop, rmsg) && rop == ws::Opcode::Text && rmsg == "echo:" + utf);
+    const std::string binary("a\0b", 3);
+    CHECK(client.send_binary_fragmented(binary, 1));
+    CHECK(client.recv_message(rop, rmsg) && rop == ws::Opcode::Binary && rmsg == "echo:" + binary);
     const std::string large(5100, 'a');
     CHECK(client.send_text(large));
     CHECK(client.send_text("next"));

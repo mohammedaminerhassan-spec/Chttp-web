@@ -35,6 +35,7 @@ class ResponseReader {
 public:
     ClientResponse response;
     bool reusable = false;
+    bool head_only = false;
     bool stopped = false;
     bool started = false;
 
@@ -73,7 +74,7 @@ public:
                 deliver_ = !sink || (view.status_code >= 200 && view.status_code < 300);
                 // The unread suffix always belongs to the current input block.
                 bytes = bytes.substr(bytes.size() - (pending_.size() - used));
-                if (view.status_code == 101 || view.status_code == 204 || view.status_code == 304)
+                if (head_only || view.status_code == 101 || view.status_code == 204 || view.status_code == 304)
                     return finish(bytes);
                 if (view.chunked) phase_ = Phase::size;
                 else if (!view.get_header("Content-Length").empty()) {

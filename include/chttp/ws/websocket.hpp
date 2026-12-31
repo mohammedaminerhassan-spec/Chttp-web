@@ -60,7 +60,8 @@ std::size_t build_handshake_response(std::string_view sec_websocket_key, char* d
 // ============================================================================
 [[nodiscard]] DecodeStatus decode_frame(std::uint8_t* buf, std::size_t len,
                                         Frame& out, std::size_t& consumed,
-                                        bool unmask_inplace = true) noexcept;
+                                        bool unmask_inplace = true,
+                                        std::size_t data_budget = static_cast<std::size_t>(-1)) noexcept;
 
 [[nodiscard]] std::size_t encode_frame(std::uint8_t* dst, std::size_t cap,
                                        Opcode opcode, const void* payload, std::size_t payload_len,
