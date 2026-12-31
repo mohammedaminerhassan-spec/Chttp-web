@@ -2,7 +2,7 @@ name: HTTP performance comparison
 on:
   push:
     branches: [perf/http-comparison, perf/measure-http]
-    paths-ignore: ['benchmarks/techempower/**', '.github/workflows/techempower.yml', '**.md']
+    paths-ignore: ['benchmarks/arena/champions/**', '.github/workflows/champions.yml', 'benchmarks/techempower/**', '.github/workflows/techempower.yml', '**.md']
   workflow_dispatch:
     inputs:
       sweep:
