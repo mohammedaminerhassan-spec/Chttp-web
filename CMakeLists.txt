@@ -11,6 +11,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+option(CHTTP_MAX_PERFORMANCE "Reserve more reactor storage and worker caches for high concurrency" OFF)
 option(CHTTP_NETWORK_ONLY "Only build the TCP/UDP reactor and its tests" OFF)
 option(CHTTP_ENABLE_HTTP3 "Enable the OpenSSL QUIC and nghttp3 client" OFF)
 option(CHTTP_ENABLE_TLS "Enable OpenSSL TLS 1.3 + ALPN support" ON)
@@ -56,6 +57,9 @@ add_library(chttp_net STATIC EXCLUDE_FROM_ALL ${CHTTP_NET_SOURCES})
 add_library(chttp::net ALIAS chttp_net)
 target_include_directories(chttp_net PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(chttp_net PUBLIC cxx_std_20)
+if(CHTTP_MAX_PERFORMANCE)
+    target_compile_definitions(chttp_net PUBLIC CHTTP_MAX_PERFORMANCE=1)
+endif()
 target_link_libraries(chttp_net PUBLIC Threads::Threads)
 target_compile_options(chttp_net PUBLIC ${CHTTP_ARCH_FLAGS_RELEASE})
 if(CHTTP_BUILD_TESTS)
@@ -123,6 +127,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" AND CMAKE_CXX_COMPILER_ID
     target_compile_definitions(chttp PUBLIC CHTTP_HAS_AVX512_DISPATCH=1)
 endif()
 
+# Worker storage is declared in a public header. Consumers need the same layout.
+if(CHTTP_MAX_PERFORMANCE)
+    target_compile_definitions(chttp PUBLIC CHTTP_MAX_PERFORMANCE=1)
+    message(STATUS "Chttp profile: performance")
+else()
+    message(STATUS "Chttp profile: balanced")
+endif()
 target_include_directories(chttp PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )

@@ -279,6 +279,15 @@ private:
         // Reuse moderate allocations and release exceptional peaks.
         std::string                               tx_scratch;
         static constexpr std::size_t kScratchLimit = 256 * 1024;
+#if defined(CHTTP_MAX_PERFORMANCE) && CHTTP_MAX_PERFORMANCE
+        static constexpr unsigned kRouteBits = 9;
+        static constexpr std::size_t kPartialCacheBytes = 1024 * 1024;
+        static constexpr std::size_t kFreeLimit = 128;
+#else
+        static constexpr unsigned kRouteBits = 6;
+        static constexpr std::size_t kPartialCacheBytes = kScratchLimit;
+        static constexpr std::size_t kFreeLimit = 64;
+#endif
         // Worker-owned TLS scratch (lazily allocated on first TLS event:
         // 0 B / 0 RSS for plain HTTP workers, avoids 16 KB stack arrays on TLS).
         RawBuf<std::uint8_t>                      tls_plain;
@@ -305,8 +314,8 @@ private:
             if (!p) return;
             partial_bytes -= p->size();
             p->clear();
-            if (free_partial_bufs.size() >= 64 ||
-                p->capacity() > kScratchLimit - cached_partial_capacity) {
+            if (free_partial_bufs.size() >= kFreeLimit ||
+                p->capacity() > kPartialCacheBytes - cached_partial_capacity) {
                 delete p;
             } else {
                 cached_partial_capacity += p->capacity();
@@ -324,7 +333,7 @@ private:
         void release_inc_state(Http1Parser::IncrementalState* s) noexcept {
             if (!s) return;
             s->reset();
-            if (free_inc_states.size() < 64) {
+            if (free_inc_states.size() < kFreeLimit) {
                 free_inc_states.push_back(s);
             } else {
                 delete s;
@@ -368,7 +377,7 @@ private:
             HttpMethod         method = HttpMethod::UNKNOWN;
             bool               valid  = false;
         };
-        RouteSlot route_cache[64];
+        RouteSlot route_cache[1u << kRouteBits];
         alignas(kCacheLineSize) RouteSlot last_route; // L0 1-entry cache: skips hash math on repeated/pipelined routes
         // Reusable per-worker request/response scratch (avoids ~4.9 KB stack
         // construction/destruction on every recv() and keeps them hot in L1).

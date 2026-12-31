@@ -34,8 +34,14 @@ EventLoop::EventLoop(std::size_t max_fds) noexcept
     // Timer pool sized for idle + ws-ping timers per connection (2 slots
     // per fd) + slack, so schedule() cannot starve at max connections.
     : timers_(50, max_fds * 2 + 64) {
-    // Start compact (128 slots) to minimize idle RSS; grows lazily on demand.
-    slots_.reserve(max_fds < 128 ? max_fds : 128);
+    // Reserve capacity without constructing entries or touching all their pages.
+#if defined(CHTTP_MAX_PERFORMANCE) && CHTTP_MAX_PERFORMANCE
+    const auto initial = max_fds < 4096 ? max_fds : 4096;
+    free_slots_.reserve(initial);
+#else
+    const auto initial = max_fds < 128 ? max_fds : 128;
+#endif
+    slots_.reserve(initial);
     epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ < 0) return;
     // Handle zero is reserved. Wakeups never consume a user registration.
@@ -187,6 +193,14 @@ int EventLoop::poll_once(int timeout_ms, std::uint64_t now_ms_hint) noexcept {
         // against an earlier callback in this batch having closed (and
         // possibly reused) that registration.
         for (int i = 0; i < n; ++i) {
+#if defined(CHTTP_MAX_PERFORMANCE) && CHTTP_MAX_PERFORMANCE && (defined(__GNUC__) || defined(__clang__))
+            // Warm the next connection while this callback is in the kernel.
+            // No pointers survive the callback. Dispatch still validates generation.
+            if (i + 2 < n) {
+                if (auto* next = lookup(evs[i + 2].data.u64); next && next->user_data)
+                    __builtin_prefetch(next->user_data, 0, 2);
+            }
+#endif
             const std::uint64_t handle = evs[i].data.u64;
             if (CHTTP_UNLIKELY(handle == 0)) { run_tasks(); continue; }
             FdEntry* ep = lookup(handle);

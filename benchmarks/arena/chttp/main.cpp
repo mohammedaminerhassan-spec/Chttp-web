@@ -108,7 +108,7 @@ int main() {
     if (std::getenv("ROUTE_SET")) {
         for (int i = 1000; i < 1512; ++i) {
             auto id = std::to_string(i);
-            server.router().get("/api/v1/" + id + "/summary",
+            server.router().get(std::getenv("SHORT_ROUTES") ? "/r/" + id : "/api/v1/" + id + "/summary",
                 [id](const HttpRequest&, Response& res) { res.text(id); });
         }
     }

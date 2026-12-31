@@ -1678,7 +1678,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
 
         // Route & invoke handler. Static routes (<=16 B paths) check the L0
         // last-route entry first (skips hashing on repeated/pipelined traffic),
-        // then the 64-entry per-worker word-key cache.
+        // then the per-worker word-key cache.
         if (!dispatched) resp.reset();
         const RouteEntry* entry = nullptr;
         if (CHTTP_LIKELY(repeated)) {
@@ -1702,7 +1702,7 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                 // Mix low bytes too: short paths previously all indexed slot zero.
                 const auto key = lo ^ std::rotl(hi, 29) ^ (plen * 0x100000001b3ULL)
                                ^ static_cast<std::uint64_t>(req.method);
-                auto& slot = w->route_cache[(key * 0x9e3779b97f4a7c15ULL) >> 58];
+                auto& slot = w->route_cache[(key * 0x9e3779b97f4a7c15ULL) >> (64 - Worker::kRouteBits)];
                 if (CHTTP_LIKELY(slot.valid && slot.method == req.method && slot.len == plen &&
                                  slot.lo == lo && slot.hi == hi)) {
                     entry = slot.entry;
