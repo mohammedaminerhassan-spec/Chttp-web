@@ -247,6 +247,14 @@ Options: `CHTTP_ENABLE_TLS` (OpenSSL, default ON), `CHTTP_BUILD_TESTS`,
 `-mtune=native`; bare `-march=native` on other arches),
 `CHTTP_ENABLE_LTO` (Release link-time optimization, default ON).
 
+### Balanced and performance builds
+
+The default `-DCHTTP_MAX_PERFORMANCE=OFF` keeps worker caches compact.
+Use `-DCHTTP_MAX_PERFORMANCE=ON` for larger reuse pools, a larger short-route
+cache and epoll prefetch. TLS is an independent choice. See the
+[profile guide and measurements](docs/performance/PROFILES.md) for the
+static musl toolchain, memory usage and CPU placement tests on GitHub Actions.
+
 ## Benchmark Arena (GitHub Actions)
 
 The Linux workflow tests Chttp-web and attempts to build uWebSockets,
