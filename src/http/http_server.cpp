@@ -1351,27 +1351,36 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
                                     copy_small(dst + tmpl.full_len, payload.data(), payload.size());
                                     written = tmpl.full_len + payload.size();
                                 }
-                            } else if (tmpl.writer_digits == 2) {
-                                const auto header = tmpl.prefix_len + 6;
-                                // Reserve room for a wider length without a second
-                                // serialization if this reply changes size.
+                            } else {
+                                // Reuse the complete wire header, never the payload.
+                                // Copy it before serialization: the SIMD copy can
+                                // extend a few bytes past the end of the header.
+                                const bool cached = tmpl.full_body_len != static_cast<std::size_t>(-1);
+                                const auto header = cached ? tmpl.full_len
+                                                           : tmpl.prefix_len + tmpl.writer_digits + 4;
+                                if (cached) copy_prefix_fast(dst, tmpl.full_hdr, header);
+                                else copy_prefix_fast(dst, tmpl.prefix, tmpl.prefix_len);
                                 const auto available = limit - cork_pos - header - 20;
-                                char* length = dst + tmpl.prefix_len;
-                                copy_prefix_fast(dst, tmpl.prefix, tmpl.prefix_len);
                                 std::size_t n = 0;
                                 resp.body_writer(resp.body_writer_ctx, dst + header, available, n);
-                                if (n <= available) {
-                                    if (n >= 10 && n < 100) {
-                                        std::memcpy(length, kDigits2 + 2 * n, 2);
-                                    } else {
-                                        char digits[24];
-                                        const auto end = std::to_chars(digits, digits + sizeof(digits), n).ptr;
-                                        tmpl.writer_digits = static_cast<std::uint8_t>(end - digits);
-                                        std::memmove(length + tmpl.writer_digits + 4, dst + header, n);
-                                        copy_bytes(length, digits, tmpl.writer_digits);
+                                if (CHTTP_LIKELY(n <= available && n == tmpl.full_body_len)) {
+                                    written = header + n;
+                                } else if (n <= available) {
+                                    char* length = dst + tmpl.prefix_len;
+                                    char number[24];
+                                    const auto end = std::to_chars(number, number + sizeof(number), n).ptr;
+                                    const auto digits = static_cast<std::size_t>(end - number);
+                                    const auto actual = tmpl.prefix_len + digits + 4;
+                                    if (actual != header) std::memmove(dst + actual, dst + header, n);
+                                    copy_bytes(length, number, digits);
+                                    std::memcpy(length + digits, "\r\n\r\n", 4);
+                                    tmpl.writer_digits = static_cast<std::uint8_t>(digits);
+                                    if (actual <= sizeof(tmpl.full_hdr)) {
+                                        std::memcpy(tmpl.full_hdr, dst, actual);
+                                        tmpl.full_len = actual;
+                                        tmpl.full_body_len = n;
                                     }
-                                    std::memcpy(length + tmpl.writer_digits, "\r\n\r\n", 4);
-                                    written = tmpl.prefix_len + tmpl.writer_digits + 4 + n;
+                                    written = actual + n;
                                 }
                             }
                         }

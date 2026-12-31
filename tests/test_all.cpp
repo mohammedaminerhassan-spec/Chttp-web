@@ -1856,7 +1856,7 @@ static void test_pipeline_response_changes() {
             return;
         }
         res.json_write([](void*, char* dst, std::size_t cap, std::size_t& out) noexcept {
-            out = index == 3 ? 100 : index == 4 ? 9 : 23;
+            out = index == 3 ? 100 : index == 4 ? 9 : index >= 8 ? 128 : 23;
             if (out <= cap) std::memset(dst, '0' + index, out);
         });
     });
@@ -1865,7 +1865,7 @@ static void test_pipeline_response_changes() {
     CHECK(socket.valid());
     socket.set_recv_timeout_ms(3000);
     std::string request;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         request += "GET /vary HTTP/1.1\r\nHost: x\r\n\r\n";
         if (i == 5) request += "GET /missing HTTP/1.1\r\nHost: x\r\n\r\n";
     }
@@ -1873,7 +1873,7 @@ static void test_pipeline_response_changes() {
     CHECK(socket.send_all_blocking(reinterpret_cast<const std::uint8_t*>(request.data()),
                                    request.size(), sent));
     std::string wire;
-    for (int slot = 1; slot <= 9; ++slot) {
+    for (int slot = 1; slot <= 10; ++slot) {
         const int i = slot > 7 ? slot - 1 : slot;
         HttpResponseView response;
         std::size_t used = 0;
@@ -1890,7 +1890,7 @@ static void test_pipeline_response_changes() {
         }
         CHECK(used > 0 && response.status_code == (i == 5 ? 201 : 200));
         CHECK(response.get_header("X-Changed") == (i == 5 ? "yes" : ""));
-        CHECK(response.body == (i == 5 ? "changed" : std::string(i == 3 ? 100 : i == 4 ? 9 : 23, '0' + i)));
+        CHECK(response.body == (i == 5 ? "changed" : std::string(i == 3 ? 100 : i == 4 ? 9 : i >= 8 ? 128 : 23, '0' + i)));
         wire.erase(0, used);
     }
     CHECK(wire.empty());
