@@ -159,45 +159,56 @@ ClientResponse Http2Client::request(HttpMethod method,
     off += h2::write_settings_frame(frame_buf.data() + off, frame_buf.size() - off, local_settings, false);
     if (!send_h2_bytes(sock, tls, frame_buf.data(), off, deadline)) return {};
 
-    // Build request headers (stream 1).
-    std::string authority = parsed.host;
-    if (authority.find(':') != std::string::npos) authority = "[" + authority + "]";
-    if (parsed.port != 443) authority += ":" + std::to_string(parsed.port);
+    // Build request headers (stream 1) on the stack (zero heap allocation).
+    char authority_buf[280];
+    std::string_view authority = parsed.host;
+    if (parsed.host.find(':') != std::string_view::npos || parsed.port != 443) {
+        const std::string tmp = (parsed.host.find(':') != std::string_view::npos
+                                     ? "[" + parsed.host + "]"
+                                     : parsed.host) +
+                                (parsed.port != 443 ? ":" + std::to_string(parsed.port) : std::string{});
+        if (tmp.size() > sizeof(authority_buf)) return {};
+        std::memcpy(authority_buf, tmp.data(), tmp.size());
+        authority = {authority_buf, tmp.size()};
+    }
 
-    std::vector<Header> headers;
-    headers.reserve(extra_count + 6);
-    headers.push_back({":method", mstr});
-    headers.push_back({":scheme", "https"});
-    headers.push_back({":authority", authority});
-    headers.push_back({":path", parsed.path});
-    if (!content_type.empty()) headers.push_back({"content-type", content_type});
+    Header headers[kMaxHeaders];
+    std::size_t header_count = 0;
+    headers[header_count++] = {":method", mstr};
+    headers[header_count++] = {":scheme", "https"};
+    headers[header_count++] = {":authority", authority};
+    headers[header_count++] = {":path", parsed.path};
+    if (!content_type.empty() && header_count < kMaxHeaders) {
+        headers[header_count++] = {"content-type", content_type};
+    }
     for (std::size_t i = 0; i < extra_count; ++i) {
-        headers.push_back(extra[i]);
+        if (header_count >= kMaxHeaders) return {};
+        headers[header_count++] = extra[i];
     }
 
     h2::HpackCodec encoder;
     h2::HpackCodec decoder;
     std::array<std::uint8_t, 16384> hpack_buf{};
-    const std::size_t hpack_len = encoder.encode(headers.data(), headers.size(), hpack_buf.data(), hpack_buf.size());
+    const std::size_t hpack_len = encoder.encode(headers, header_count, hpack_buf.data(), hpack_buf.size());
     if (hpack_len == 0) return {};
 
     const bool end_with_headers = body.empty();
-    std::vector<std::uint8_t> req_pkt(hpack_len + 16);
+    std::array<std::uint8_t, 16384 + 16> req_stack{};
     const std::size_t hlen = h2::write_headers_frame(
-        req_pkt.data(), req_pkt.size(), 1, hpack_buf.data(), hpack_len, true, end_with_headers);
-    if (hlen == 0 || !send_h2_bytes(sock, tls, req_pkt.data(), hlen, deadline)) return {};
+        req_stack.data(), req_stack.size(), 1, hpack_buf.data(), hpack_len, true, end_with_headers);
+    if (hlen == 0 || !send_h2_bytes(sock, tls, req_stack.data(), hlen, deadline)) return {};
 
     if (!body.empty()) {
         std::size_t bpos = 0;
         constexpr std::size_t kChunk = 16384;
-        std::vector<std::uint8_t> data_pkt(kChunk + 16);
+        std::array<std::uint8_t, kChunk + 16> data_stack{};
         while (bpos < body.size()) {
             const std::size_t n = std::min(kChunk, body.size() - bpos);
             const bool fin = (bpos + n == body.size());
             const std::size_t dlen = h2::write_data_frame(
-                data_pkt.data(), data_pkt.size(), 1,
+                data_stack.data(), data_stack.size(), 1,
                 reinterpret_cast<const std::uint8_t*>(body.data() + bpos), n, fin);
-            if (dlen == 0 || !send_h2_bytes(sock, tls, data_pkt.data(), dlen, deadline)) return {};
+            if (dlen == 0 || !send_h2_bytes(sock, tls, data_stack.data(), dlen, deadline)) return {};
             bpos += n;
         }
     }
@@ -206,6 +217,8 @@ ClientResponse Http2Client::request(HttpMethod method,
     ClientResponse resp{};
     std::vector<std::uint8_t> rx;
     rx.reserve(32768);
+    std::size_t rx_pos = 0;
+    std::uint32_t unacked_bytes = 0;
     std::array<std::uint8_t, 16384> plain{};
     std::array<std::uint8_t, 16384> enc{};
     std::uint32_t peer_max_frame = kH2MaxFrameSize;
@@ -237,15 +250,14 @@ ClientResponse Http2Client::request(HttpMethod method,
             return {};
         }
 
-        std::size_t pos = 0;
-        while (rx.size() - pos >= 9) {
+        while (rx.size() - rx_pos >= 9) {
             h2::FrameHeader fh{};
-            if (!h2::parse_frame_header(rx.data() + pos, 9, fh)) return {};
+            if (!h2::parse_frame_header(rx.data() + rx_pos, 9, fh)) return {};
             if (fh.length > peer_max_frame || fh.length > 16384u * 4) return {};
-            if (rx.size() - pos < 9 + fh.length) break;
+            if (rx.size() - rx_pos < 9 + fh.length) break;
 
-            const std::uint8_t* payload = rx.data() + pos + 9;
-            pos += 9 + fh.length;
+            const std::uint8_t* payload = rx.data() + rx_pos + 9;
+            rx_pos += 9 + fh.length;
 
             switch (fh.type) {
                 case h2::FrameType::Settings: {
@@ -336,11 +348,16 @@ ClientResponse Http2Client::request(HttpMethod method,
                     }
                     if (resp.body.size() + dlen_rem > max_body_bytes_) return {};
                     resp.body.append(reinterpret_cast<const char*>(dptr), dlen_rem);
-                    if (dlen_rem > 0) {
-                        std::array<std::uint8_t, 26> wu{};
-                        std::size_t wlen = h2::write_window_update(wu.data(), wu.size(), 0, static_cast<std::uint32_t>(dlen_rem));
-                        wlen += h2::write_window_update(wu.data() + wlen, wu.size() - wlen, 1, static_cast<std::uint32_t>(dlen_rem));
-                        if (!send_h2_bytes(sock, tls, wu.data(), wlen, deadline)) return {};
+                    if (dlen_rem > 0 && !(fh.flags & h2::kFlagEndStream)) {
+                        unacked_bytes += static_cast<std::uint32_t>(dlen_rem);
+                        // Batch WINDOW_UPDATE to cut syscalls & tail latency.
+                        if (unacked_bytes >= 32768u) {
+                            std::array<std::uint8_t, 26> wu{};
+                            std::size_t wlen = h2::write_window_update(wu.data(), wu.size(), 0, unacked_bytes);
+                            wlen += h2::write_window_update(wu.data() + wlen, wu.size() - wlen, 1, unacked_bytes);
+                            if (!send_h2_bytes(sock, tls, wu.data(), wlen, deadline)) return {};
+                            unacked_bytes = 0;
+                        }
                     }
                     if (fh.flags & h2::kFlagEndStream) done = true;
                     break;
@@ -349,8 +366,12 @@ ClientResponse Http2Client::request(HttpMethod method,
                     break;
             }
         }
-        if (pos > 0) {
-            rx.erase(rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(pos));
+        if (rx_pos == rx.size()) {
+            rx.clear();
+            rx_pos = 0;
+        } else if (rx_pos >= 4096) {
+            rx.erase(rx.begin(), rx.begin() + static_cast<std::ptrdiff_t>(rx_pos));
+            rx_pos = 0;
         }
     }
 

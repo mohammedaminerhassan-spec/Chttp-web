@@ -52,6 +52,29 @@ struct H3ConnState {
     NgHttp3Ptr codec{nullptr, nghttp3_conn_del};
     std::unordered_map<std::int64_t, SslPtr> streams;
     std::unordered_map<std::int64_t, H3StreamData> reqs;
+    std::vector<std::int64_t> scratch_ids;
+    bool closed = false;
+
+    static std::string_view fast_status_str(int code, std::string& fallback) noexcept {
+        switch (code) {
+            case 200: return "200";
+            case 201: return "201";
+            case 204: return "204";
+            case 301: return "301";
+            case 302: return "302";
+            case 304: return "304";
+            case 400: return "400";
+            case 401: return "401";
+            case 403: return "403";
+            case 404: return "404";
+            case 413: return "413";
+            case 429: return "429";
+            case 500: return "500";
+            default:
+                fallback = std::to_string(code);
+                return fallback;
+        }
+    }
 
     H3ConnState(const Http3ServerConfig& c, const Router& r, SslPtr ssl)
         : cfg(c), router(r), conn(std::move(ssl)) {}
@@ -143,7 +166,7 @@ struct H3ConnState {
             resp.text("Not Found", 404);
         }
 
-        st.resp_status = std::to_string(resp.status_code);
+        const std::string_view status_sv = fast_status_str(resp.status_code, st.resp_status);
         st.resp_content_type = resp.content_type;
         st.resp_body = std::string(resp.body());
         st.resp_offset = 0;
@@ -157,7 +180,7 @@ struct H3ConnState {
         };
         const std::string len_str = std::to_string(st.resp_body.size());
         nghttp3_nv headers[] = {
-            nv(":status", st.resp_status),
+            nv(":status", status_sv),
             nv("content-type", st.resp_content_type.empty() ? "text/plain" : st.resp_content_type),
             nv("content-length", len_str)
         };
@@ -220,7 +243,12 @@ struct H3ConnState {
     }
 
     void step() noexcept {
+        if (closed) return;
         (void)SSL_handle_events(conn.get());
+        if (SSL_get_shutdown(conn.get()) != 0) {
+            closed = true;
+            return;
+        }
         while (SSL_get_accept_stream_queue_len(conn.get()) > 0) {
             SslPtr incoming(SSL_accept_stream(conn.get(), SSL_ACCEPT_STREAM_NO_BLOCK), SSL_free);
             if (!incoming) break;
@@ -229,11 +257,10 @@ struct H3ConnState {
         }
 
         std::array<std::uint8_t, 16384> buf{};
-        std::vector<std::int64_t> ids;
-        ids.reserve(streams.size());
-        for (const auto& [id, _] : streams) ids.push_back(id);
+        scratch_ids.clear();
+        for (const auto& [id, _] : streams) scratch_ids.push_back(id);
 
-        for (std::int64_t id : ids) {
+        for (std::int64_t id : scratch_ids) {
             auto it = streams.find(id);
             if (it == streams.end()) continue;
             SSL* s = it->second.get();
@@ -292,8 +319,18 @@ bool Http3Server::run() noexcept {
 
     std::vector<std::unique_ptr<H3ConnState>> conns;
     while (!stop_requested()) {
+        // Compute tightest QUIC event timeout across active connections.
+        int wait_ms = conns.empty() ? 20 : 10;
+        for (const auto& c : conns) {
+            timeval tv{};
+            int is_inf = 0;
+            if (SSL_get_event_timeout(c->conn.get(), &tv, &is_inf) && !is_inf) {
+                const int ms = static_cast<int>(tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000);
+                if (ms < wait_ms) wait_ms = ms > 0 ? ms : 0;
+            }
+        }
         pollfd pfd{fd, POLLIN, 0};
-        (void)::poll(&pfd, 1, 20);
+        (void)::poll(&pfd, 1, wait_ms);
         (void)SSL_handle_events(listener.get());
 
         while (conns.size() < cfg_.max_conns) {
@@ -304,8 +341,15 @@ bool Http3Server::run() noexcept {
                 conns.push_back(std::move(st));
             }
         }
-        for (auto& c : conns) {
-            c->step();
+        for (std::size_t i = 0; i < conns.size(); ) {
+            conns[i]->step();
+            if (conns[i]->closed) {
+                // Swap-and-pop reap prevents memory leaks on closed QUIC connections.
+                conns[i] = std::move(conns.back());
+                conns.pop_back();
+            } else {
+                ++i;
+            }
         }
     }
     return true;
