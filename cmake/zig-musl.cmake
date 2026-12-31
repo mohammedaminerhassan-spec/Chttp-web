@@ -9,7 +9,9 @@ find_program(CHTTP_RANLIB NAMES llvm-ranlib-19 llvm-ranlib REQUIRED)
 set(CMAKE_AR "${CHTTP_AR}")
 set(CMAKE_RANLIB "${CHTTP_RANLIB}")
 set(CMAKE_C_FLAGS_INIT "-mcpu=x86_64_v3")
-set(CMAKE_CXX_FLAGS_INIT "-mcpu=x86_64_v3")
+# Zig 0.14's Clang 19 requires EVEX512 even on target-attributed simdjson
+# Ice Lake functions. Retain AVX2, with the same setting in consumer TUs.
+set(CMAKE_CXX_FLAGS_INIT "-mcpu=x86_64_v3 -DSIMDJSON_IMPLEMENTATION_ICELAKE=0")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-static")
 set(CHTTP_STATIC_MUSL ON CACHE BOOL "Static musl")
 set(CHTTP_NATIVE_ARCH OFF CACHE BOOL "Use the explicit Zig CPU baseline")

@@ -122,8 +122,12 @@ add_library(chttp STATIC
 # servers automatically get 64-byte vectors for large scans and WS unmasking.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_sources(chttp PRIVATE src/core/simd512.cpp)
-    set_source_files_properties(src/core/simd512.cpp PROPERTIES
-        COMPILE_OPTIONS "-mavx512f;-mavx512bw")
+    if(CHTTP_ZIG)
+        set_source_files_properties(src/core/simd512.cpp PROPERTIES COMPILE_OPTIONS "-mcpu=x86_64_v4")
+    else()
+        set_source_files_properties(src/core/simd512.cpp PROPERTIES
+            COMPILE_OPTIONS "-mavx512f;-mavx512bw")
+    endif()
     target_compile_definitions(chttp PUBLIC CHTTP_HAS_AVX512_DISPATCH=1)
 endif()
 

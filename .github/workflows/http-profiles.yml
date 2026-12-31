@@ -7,6 +7,21 @@ on:
 permissions:
   contents: read
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y clang libssl-dev ninja-build
+      - name: Test performance mode with TLS
+        run: |
+          CC=clang CXX=clang++ cmake -S . -B verify -G Ninja -DCHTTP_MAX_PERFORMANCE=ON \
+            -DCHTTP_ENABLE_TLS=ON -DCHTTP_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build verify -j3
+          ctest --test-dir verify --output-on-failure
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -22,13 +37,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends clang lld llvm-19 ninja-build wrk libssl-dev
           lscpu | head -25
-      - name: Test performance mode with TLS
-        run: |
-          CC=clang CXX=clang++ cmake -S . -B verify -G Ninja -DCHTTP_MAX_PERFORMANCE=ON \
-            -DCHTTP_ENABLE_TLS=ON -DCHTTP_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
-          cmake --build verify -j3
-          ctest --test-dir verify --output-on-failure
       - name: Build static musl profiles and glibc control
         run: |
           set -euo pipefail
