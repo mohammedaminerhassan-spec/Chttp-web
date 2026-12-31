@@ -84,19 +84,20 @@ def run(mode, trial, workers, routes=False):
             server.wait()
 
 
-modes = ["control","balanced","performance"]
-for trial in range(2):
-    for mode in (modes if trial == 0 else modes[::-1]):
-        run(mode,trial,2)
-        run(mode,trial,2,True)
+if __name__ == "__main__":
+    modes = ["control","balanced","performance"]
+    for trial in range(2):
+        for mode in (modes if trial == 0 else modes[::-1]):
+            run(mode,trial,2)
+            run(mode,trial,2,True)
 
-with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
-    print("Two 3s trials in reverse order. Row key is mode-workers-clients-case-connections. "
-          "Latency in us per request or per batch for x16. RSS in KiB after probes and process high-water so far.",file=report)
-    print("\n| Layout | RPS | Mean | p99 | Idle | Peak |\n|---|---:|---:|---:|---:|---:|",file=report)
-    for key,rows in sorted(values.items()):
-        cells = [str(round(statistics.mean(v) if i<3 else max(v),2)) if all(v) else "n/a"
-                 for i,v in enumerate(zip(*rows))]
-        line = "| " + " | ".join([key]+cells) + " |"
-        print(line)
-        print(line,file=report)
+    with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
+        print("Two 3s trials in reverse order. Row key is mode-workers-clients-case-connections. "
+              "Latency in us per request or per batch for x16. RSS in KiB after probes and process high-water so far.",file=report)
+        print("\n| Layout | RPS | Mean | p99 | Idle | Peak |\n|---|---:|---:|---:|---:|---:|",file=report)
+        for key,rows in sorted(values.items()):
+            cells = [str(round(statistics.mean(v) if i<3 else max(v),2)) if all(v) else "n/a"
+                     for i,v in enumerate(zip(*rows))]
+            line = "| " + " | ".join([key]+cells) + " |"
+            print(line)
+            print(line,file=report)

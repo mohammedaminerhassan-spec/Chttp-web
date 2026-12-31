@@ -1,6 +1,11 @@
 name: Chttp profiles
 on:
   workflow_dispatch:
+    inputs:
+      placement:
+        description: Measure single-request latency across CPU layouts
+        type: boolean
+        default: false
   push:
     branches: [perf/measure-http]
     paths: ['.github/workflows/http-profiles.yml', 'cmake/zig-musl.cmake', 'benchmarks/profiles/**']
@@ -23,6 +28,8 @@ jobs:
           cmake --build verify -j3
           ctest --test-dir verify --output-on-failure
   compare:
+    env:
+      PLACEMENT: ${{ inputs.placement || contains(github.event.head_commit.message, '[cpu-layout]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -40,7 +47,9 @@ jobs:
       - name: Build static musl profiles and glibc control
         run: |
           set -euo pipefail
-          for profile in balanced performance control; do
+          profiles=(balanced performance control)
+          if [[ "$PLACEMENT" == true ]]; then profiles=(performance); fi
+          for profile in "${profiles[@]}"; do
             opts=(-DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/zig-musl.cmake")
             if [[ "$profile" == performance ]]; then opts+=(-DCHTTP_MAX_PERFORMANCE=ON); fi
             if [[ "$profile" == control ]]; then
@@ -53,7 +62,12 @@ jobs:
             if readelf -l "$profile/bench_chttp" | grep 'INTERP'; then exit 1; fi
           done
       - name: Measure HTTP and JSON
-        run: python3 -u benchmarks/profiles/compare.py
+        run: |
+          if [[ "$PLACEMENT" == true ]]; then
+            python3 -u benchmarks/profiles/placement.py
+          else
+            python3 -u benchmarks/profiles/compare.py
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
