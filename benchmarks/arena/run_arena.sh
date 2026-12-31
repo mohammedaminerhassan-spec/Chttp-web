@@ -57,25 +57,35 @@ run_one() {
 
   echo "==> Benchmarking ${name} on 127.0.0.1:${port} (THREADS=${THREADS} ${extra_env})"
   local extra_args=()
+  local log_file="${SCRIPT_DIR}/results/server_${port}.log"
   if [[ "${name}" == *"Seastar"* ]]; then
     extra_args=("--smp=${THREADS}" "--memory=256M" "--default-log-level=error" "--overprovisioned")
   fi
   if [[ -n "${extra_env}" ]]; then
-    env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" "${extra_args[@]}" >/dev/null 2>&1 &
+    env PORT="${port}" THREADS="${THREADS}" ${extra_env} "${bin}" "${extra_args[@]}" >"${log_file}" 2>&1 &
   else
-    PORT="${port}" THREADS="${THREADS}" "${bin}" "${extra_args[@]}" >/dev/null 2>&1 &
+    PORT="${port}" THREADS="${THREADS}" "${bin}" "${extra_args[@]}" >"${log_file}" 2>&1 &
   fi
   local pid=$!
 
-  # Wait until ready
-  for _ in $(seq 1 50); do
+  # Wait until ready (give Seastar up to 15s for shard initialization)
+  local wait_iters=50
+  if [[ "${name}" == *"Seastar"* ]]; then wait_iters=150; fi
+  local ready=0
+  for _ in $(seq 1 "${wait_iters}"); do
+    if ! kill -0 "${pid}" 2>/dev/null; then break; fi
     if curl -sf "http://127.0.0.1:${port}/plaintext" >/dev/null 2>&1; then
+      ready=1
       break
     fi
     sleep 0.1
   done
 
-  if ! kill -0 "${pid}" 2>/dev/null; then
+  if [[ "${ready}" -ne 1 ]]; then
+    echo "    [!] ${name} failed to become ready on port ${port}; last log lines:"
+    tail -n 20 "${log_file}" 2>/dev/null || true
+    kill "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
     echo "| ${name} | _failed to start_ | - | - | - | - | - |" >> "${SUMMARY_FILE}"
     return
   fi
