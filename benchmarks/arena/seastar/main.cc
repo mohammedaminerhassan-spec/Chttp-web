@@ -1,5 +1,7 @@
+#include <seastar/core/abort_source.hh>
 #include <seastar/core/app-template.hh>
 #include <seastar/core/reactor.hh>
+#include <seastar/core/sleep.hh>
 #include <seastar/http/handlers.hh>
 #include <seastar/http/httpd.hh>
 #include <seastar/http/routes.hh>
@@ -45,7 +47,7 @@ int main(int argc, char** argv) {
     return app.run(argc, argv, [port]() -> seastar::future<> {
         auto server = seastar::make_shared<httpd::http_server_control>();
         co_await server->start();
-        auto stop_server = seastar::defer([server] {
+        auto stop_server = seastar::defer([server]() noexcept {
             (void)server->stop();
         });
         co_await server->set_routes([](httpd::routes& r) {
