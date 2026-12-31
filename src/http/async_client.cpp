@@ -67,6 +67,9 @@ struct AsyncHttpClient::Impl {
     std::uint64_t mailbox_handle;
     std::unordered_map<Id, std::unique_ptr<Request>> requests;
     std::vector<Channel> idle;
+    // Cancelled lookups still occupy resolver capacity until their reply
+    // is drained. This also bounds cache-hit replies queued before a poll.
+    std::size_t outstanding_dns = 0;
     Id sequence = 0;
     bool closing = false;
 
@@ -119,8 +122,11 @@ struct AsyncHttpClient::Impl {
     }
 
     bool resolve(Request& req) {
+        if (outstanding_dns >= capacity) return false;
         auto* lookup = new Lookup{mailbox, req.id};
+        ++outstanding_dns;
         if (dns_resolve_async(req.url.host, req.url.port, resolved, lookup)) return true;
+        --outstanding_dns;
         delete lookup;
         return false;
     }
@@ -134,6 +140,7 @@ struct AsyncHttpClient::Impl {
             std::lock_guard guard(client.mailbox->mutex);
             ready.swap(client.mailbox->ready);
         }
+        client.outstanding_dns -= ready.size();
         for (auto& result : ready) {
             auto it = client.requests.find(result.id);
             if (it == client.requests.end()) continue;
@@ -294,7 +301,11 @@ struct AsyncHttpClient::Impl {
                 }
                 if (status == TlsStatus::Closed) return end_stream(req);
                 if (status == TlsStatus::Error) return finish(req, Error::tls);
-                if (status == TlsStatus::WantWrite) continue;
+                if (status == TlsStatus::WantWrite) {
+                    if (flush_tls(req) && wait_for(req, true) && !loop.rearm_handle(req.handle))
+                        finish(req, Error::transport);
+                    return;
+                }
                 if (status == TlsStatus::WantRead) {
                     if (!flush_tls(req)) return;
                     auto result = channel.socket.recv_some(block, sizeof(block), n);

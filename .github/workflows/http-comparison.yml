@@ -26,8 +26,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Build with native QUIC support
         run: |
-          cmake -S . -B quic-build -G Ninja -DCHTTP_ENABLE_HTTP3=ON -DCHTTP_ENABLE_LTO=OFF -DCHTTP_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Debug
-          cmake --build quic-build --target chttp_h3_test --parallel 3
+          cmake -S . -B quic-build -G Ninja -DCHTTP_ENABLE_HTTP3=ON -DCHTTP_ENABLE_LTO=OFF -DCHTTP_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build quic-build --target chttp_h3_test chttp_stream_bench --parallel 3
       - name: Verify QUIC, cancellation, certificate checks and asynchronous TLS
         shell: bash
         run: |
@@ -37,6 +37,7 @@ jobs:
           mkdir "$tmp/www"
           head -c 524288 /dev/zero | tr '\000' x > "$tmp/www/data"
           printf ready > "$tmp/www/ready"
+          head -c 33554432 /dev/zero | tr '\000' x > "$tmp/www/large"
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
             -subj /CN=chttp.test -addext subjectAltName=DNS:chttp.test \
             -out "$tmp/cert.pem" -keyout "$tmp/key.pem"
@@ -44,6 +45,11 @@ jobs:
           {
               admin off
               auto_https off
+          }
+          http://127.0.0.1:9080 {
+              bind 127.0.0.1
+              root * $tmp/www
+              file_server
           }
           https://chttp.test:9443 {
               bind 127.0.0.1
@@ -60,6 +66,14 @@ jobs:
             sleep .1
           done
           SSL_CERT_FILE="$tmp/cert.pem" timeout 40 quic-build/chttp_h3_test
+          {
+            echo '### HTTP/1.1 download, separate processes, 32 MiB loopback'
+            echo '| Mode | Verified bytes | Chunks | Peak RSS KiB | Elapsed ms |'
+            echo '|---|---:|---:|---:|---:|'
+            for mode in buffered stream async async stream buffered; do
+              timeout 40 quic-build/chttp_stream_bench "$mode" http://127.0.0.1:9080/large
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
   compare:
     runs-on: ubuntu-latest
     timeout-minutes: 20

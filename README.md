@@ -75,6 +75,58 @@ if (r.ok) std::printf("%d %s\n", r.status_code, r.body.c_str());
 auto p = client.post("http://127.0.0.1:8080/echo", "{\"a\":1}", "application/json");
 ```
 
+### Streaming and asynchronous GET
+
+`HttpClient::stream_get(url, sink)` follows the same redirect setting as `get`.
+A sink receives borrowed views of 2xx response data and returns false to abort.
+Only publish output after checking both `ok` and the final status code. A
+truncated transfer can deliver a prefix before reporting failure. Set the
+fourth constructor parameter to the desired wire limit in bytes (default
+64 MiB, includes chunk framing). HTTP/1 streaming reads at most 16 KiB per
+callback and caps incomplete chunk metadata at 64 KiB.
+
+For concurrent HTTP/1.1 or HTTPS GETs, attach one client to a caller-owned
+Linux event loop. The following example counts bytes without storing the body.
+
+```cpp
+std::size_t bytes = 0;
+chttp::EventLoop loop(256);
+chttp::AsyncHttpClient downloads(loop, 128, 512u << 20);
+auto id = downloads.get("http://127.0.0.1:8080/hello",
+    [&](chttp::AsyncHttpClient::Error error, chttp::ClientResponse response) {
+        if (error == chttp::AsyncHttpClient::Error::none && response.status_code == 200)
+            std::printf("Received %zu bytes\n", bytes);
+    },
+    [&](std::string_view part) {
+        bytes += part.size();
+        return true;
+    }, 30000);
+if (!id) return 1;
+while (downloads.active()) {
+    if (loop.poll_once(10) < 0) return 1;
+}
+```
+
+Submit and call `cancel(id)` on the loop thread. An accepted request gets one
+completion, including cancellation, timeout and shutdown. A rejected submission
+returns zero. The default active limit is 256 with up to 16 idle sockets per
+client. DNS runs on the shared resolver pool. The timeout covers DNS and I/O
+at the loop's timer resolution. Keep callbacks short and nonthrowing, and keep
+their captures alive through completion. Never destroy the client or recurse
+into polling inside callbacks. Without a sink the client buffers the body.
+Redirects are returned for the caller to handle.
+
+### Optional HTTP/3 client
+
+Enable `CHTTP_ENABLE_HTTP3=ON` with TLS, OpenSSL 3.5+ with QUIC, pkg-config
+and libnghttp3 1.6+. Use `chttp::Http3Client{}.get(https_url, sink)` for an
+explicit HTTP/3 GET with system certificate verification. This synchronous
+API opens one QUIC connection per call. Run it outside the reactor. Its
+default payload limit is 64 MiB. The 30-second deadline cannot interrupt
+system DNS resolution or a running callback. The HTTP/3 option is client-only.
+
+### Server TLS
+
 For TLS 1.2 or 1.3 with ALPN, pass the certificate chain and private key
 as PEM **file paths** before binding. Stop startup if setup fails.
 

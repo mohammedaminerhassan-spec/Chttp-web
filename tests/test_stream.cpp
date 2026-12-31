@@ -107,5 +107,18 @@ int main() {
     }, [](auto) { return false; }));
     drain();
     REQUIRE(completed == 5);
+    std::size_t parts = 0;
+    AsyncHttpClient::Id partial = 0;
+    partial = async.get(base + "/big", [&](Error e, ClientResponse r) {
+        REQUIRE(e == Error::cancelled && !r.ok);
+        ++completed;
+    }, [&](std::string_view) {
+        ++parts;
+        REQUIRE(async.cancel(partial));
+        return true;
+    });
+    REQUIRE(partial);
+    drain();
+    REQUIRE(completed == 6 && parts == 1);
     server.stop();
 }
