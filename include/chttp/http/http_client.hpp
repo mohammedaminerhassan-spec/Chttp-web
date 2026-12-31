@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +26,9 @@ struct ParsedUrl {
     std::uint16_t port  = 80;
     std::string   path  = "/";
 };
+
+// Consume the view synchronously. Return false to abort and discard the socket.
+using BodySink = std::function<bool(std::string_view)>;
 
 struct ClientResponse {
     bool        ok          = false;
@@ -70,6 +74,8 @@ public:
                                          std::size_t extra_count = 0) noexcept;
 
     [[nodiscard]] ClientResponse get(std::string_view url) noexcept;
+    // Delivers successful 2xx bodies only. The response body remains empty.
+    [[nodiscard]] ClientResponse stream_get(std::string_view url, const BodySink& sink) noexcept;
     [[nodiscard]] ClientResponse post(std::string_view url, std::string_view body,
                                       std::string_view content_type = "application/json") noexcept;
     [[nodiscard]] ClientResponse put(std::string_view url, std::string_view body,
@@ -119,9 +125,14 @@ private:
     bool flush_tls_out(Conn& c) noexcept;
     bool send_bytes(Conn& c, const std::uint8_t* data, std::size_t len) noexcept;
     IoResult recv_bytes(Conn& c, std::uint8_t* dst, std::size_t cap, std::size_t& out_read) noexcept;
+    ClientResponse request_impl(HttpMethod method, std::string_view host, std::uint16_t port,
+                                std::string_view path, std::string_view body, std::string_view content_type,
+                                bool keep_alive, bool use_tls, const Header* extra,
+                                std::size_t extra_count, const BodySink* sink) noexcept;
     Attempt try_request(Conn& c, HttpMethod method, std::string_view host, std::uint16_t port,
                         std::string_view path, std::string_view body, std::string_view content_type,
-                        bool keep_alive, bool use_tls, const Header* extra, std::size_t extra_count) noexcept;
+                        bool keep_alive, bool use_tls, const Header* extra, std::size_t extra_count,
+                        const BodySink* sink) noexcept;
     std::unique_ptr<Conn> acquire_conn(std::string_view host, std::uint16_t port, bool use_tls,
                                        bool& was_pooled) noexcept;
     void release_conn(std::unique_ptr<Conn> c) noexcept;

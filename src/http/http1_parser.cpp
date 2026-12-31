@@ -841,6 +841,10 @@ ParseResult Http1Parser::parse_response(std::string_view buf, HttpResponseView& 
     return ParseResult::Complete;
 }
 
+bool Http1Parser::parse_chunk_size(std::string_view line, std::size_t& size) noexcept {
+    return parse_size_hex(line, size);
+}
+
 static ParseResult decode_chunks(std::string_view src, char* dst, std::size_t dst_cap,
                                   Http1Parser::ChunkCursor& cursor) noexcept {
     std::size_t pos = cursor.wire;

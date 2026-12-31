@@ -106,6 +106,7 @@ add_library(chttp STATIC
     src/http/router.cpp
     src/http/http_server.cpp
     src/http/http_client.cpp
+    src/http/async_client.cpp
     src/ws/websocket.cpp
     src/ws/ws_client.cpp
 )
@@ -227,6 +228,10 @@ if(CHTTP_BUILD_TESTS)
     add_executable(chttp_tests tests/test_all.cpp)
     target_link_libraries(chttp_tests PRIVATE chttp)
     add_test(NAME framework COMMAND chttp_tests)
+    add_executable(chttp_stream_tests tests/test_stream.cpp)
+    target_link_libraries(chttp_stream_tests PRIVATE chttp)
+    add_test(NAME stream COMMAND chttp_stream_tests)
+    set_tests_properties(stream PROPERTIES TIMEOUT 30)
 endif()
 
 if(CHTTP_BUILD_BENCHMARKS)

@@ -45,6 +45,8 @@ public:
     // Append raw fragments to the same logical buffer between calls. Complete
     // chunks are compacted into its prefix and never decoded again. The
     // cursor stores offsets, so moving/reallocating the buffer is safe.
+    [[nodiscard]] static bool parse_chunk_size(std::string_view line, std::size_t& size) noexcept;
+
     struct ChunkCursor {
         std::size_t wire = 0;
         std::size_t decoded = 0;

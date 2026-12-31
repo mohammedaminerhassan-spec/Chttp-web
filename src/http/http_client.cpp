@@ -1,4 +1,5 @@
 #include "chttp/http/http_client.hpp"
+#include "response_reader.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -294,7 +295,8 @@ void HttpClient::release_conn(std::unique_ptr<Conn> c) noexcept {
 HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::string_view host, std::uint16_t port,
                                             std::string_view path, std::string_view body,
                                             std::string_view content_type, bool keep_alive, bool use_tls,
-                                            const Header* extra, std::size_t extra_count) noexcept {
+                                            const Header* extra, std::size_t extra_count,
+                                            const BodySink* sink) noexcept {
     Attempt att;
     ClientResponse& resp = att.resp;
 
@@ -362,6 +364,22 @@ HttpClient::Attempt HttpClient::try_request(Conn& c, HttpMethod method, std::str
     if (!send_bytes(c, reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size())) return att;
 
     c.read_deadline = timeout_ms_ ? steady_now_ms() + timeout_ms_ : 0;
+    if (sink) {
+        detail::ResponseReader reader(max_response_bytes_);
+        std::uint8_t block[16384];
+        for (;;) {
+            std::size_t n = 0;
+            auto io = recv_bytes(c, block, sizeof(block), n);
+            if (io != IoResult::Ok && io != IoResult::Eof) return att;
+            if (n) att.got_any_bytes = true;
+            const auto result = io == IoResult::Eof ? reader.eof() :
+                reader.feed({reinterpret_cast<const char*>(block), n}, *sink);
+            if (result == ParseResult::Incomplete) continue;
+            att.resp = std::move(reader.response);
+            att.reusable = keep_alive && reader.reusable && io != IoResult::Eof;
+            return att;
+        }
+    }
     constexpr std::size_t max_headers = 64 * 1024;
     std::size_t header_budget = max_headers;
     c.recv_buf.clear();
@@ -494,6 +512,20 @@ ClientResponse HttpClient::request(HttpMethod method,
                                    bool use_tls,
                                    const Header* extra,
                                    std::size_t extra_count) noexcept {
+    return request_impl(method, host, port, path, body, content_type, keep_alive, use_tls,
+                        extra, extra_count, nullptr);
+}
+
+ClientResponse HttpClient::stream_get(std::string_view url, const BodySink& sink) noexcept {
+    auto u = parse_url(url);
+    if (!u.valid || !sink) return {};
+    return request_impl(HttpMethod::GET, u.host, u.port, u.path, {}, {}, true, u.tls, nullptr, 0, &sink);
+}
+
+ClientResponse HttpClient::request_impl(HttpMethod method, std::string_view host, std::uint16_t port,
+                                        std::string_view path, std::string_view body, std::string_view content_type,
+                                        bool keep_alive, bool use_tls, const Header* extra,
+                                        std::size_t extra_count, const BodySink* sink) noexcept {
     if (host.empty() || !port || (extra_count && !extra) || method == HttpMethod::UNKNOWN) return {};
     if (!Http1Parser::valid_response_field({"Content-Type", content_type})) return {};
     for (std::size_t i = 0; i < extra_count; ++i) {
@@ -521,7 +553,7 @@ ClientResponse HttpClient::request(HttpMethod method,
         if (!conn) return {};
 
         Attempt att = try_request(*conn, cur_method, cur_host, cur_port, cur_path, cur_body, cur_ct,
-                                  keep_alive, cur_tls, cur_extra, cur_extra_count);
+                                  keep_alive, cur_tls, cur_extra, cur_extra_count, sink);
         if (!att.resp.ok) {
             close_conn(*conn);
             const bool idempotent = cur_method == HttpMethod::GET || cur_method == HttpMethod::HEAD ||
