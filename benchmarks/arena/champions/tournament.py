@@ -16,6 +16,15 @@ GO = ["fasthttp", "Fiber", "Gin", "net-http"]
 NAMES = ["Chttp", "H2O", "May", "Drogon", "uWebSockets", "Cinatra",
          "Actix", "Hyper", "Axum", "Kestrel", "Vertx", "Ntex", *GO]
 CASES = [("plaintext", 1), ("json", 1), ("plaintext", 16), ("json", 16)]
+# Give every server the same CPU set, one logical CPU per physical core.
+cores = {}
+for cpu in sorted(os.sched_getaffinity(0)):
+    topo = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+    key = tuple((topo/k).read_text().strip() for k in ("physical_package_id", "core_id"))
+    cores.setdefault(key,cpu)
+if len(cores) < 2:
+    raise SystemExit("Need two physical cores")
+mask = ",".join(map(str,list(cores.values())[:2]))
 unavailable = {}
 summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
 def report(line=""):
@@ -95,7 +104,8 @@ def trial(name, stage, idx, seconds):
         exe.chmod(0o755)
     if name in GO:
         cmd += [name]
-    env = dict(os.environ, PORT=str(port), THREADS="2", GOMAXPROCS="2",
+    cmd = ["taskset","-c",mask] + cmd
+    env = dict(os.environ, PORT=str(port), THREADS="2", GOMAXPROCS="2", PIN_THREADS="1",
                HTTP_HEADERS="1", DOTNET_PROCESSOR_COUNT="2", USE_IO_URING="0")
     tag = OUT / f"{stage}-{name}"
     with tag.with_suffix(".log").open("w") as log:
@@ -115,9 +125,11 @@ def trial(name, stage, idx, seconds):
             load(port,"json",1,2)
             row = []
             cases = [(path,depth,96) for path,depth in CASES]
+            cases.extend([("plaintext",1,24),("plaintext",1,48)])
             if stage.startswith("Final") or stage == "Profile":
                 cases.extend([("mixed",16,96),("json",1,8)])
             for path, depth, conns in cases:
+                log.write(f"\n{path} depth={depth} connections={conns}\n")
                 def ticks():
                     stat = Path(f"/proc/{proc.pid}/stat").read_text().split()
                     return int(stat[13])+int(stat[14])
@@ -155,10 +167,10 @@ def rank(pool, label):
             return round(st.median(values)) if all(values) else None
         rates = [med(i,0) for i in range(4)]
         if label == "Final":
-            print("PROFILE", name, "mixed16 RPS/mean", med(4,0), med(4,1),
-                  "8conns JSON RPS/mean/p99", med(5,0), med(5,1), med(5,2),
-                  "CPU ns/req", [med(i,3) for i in range(6)])
-        rows[name] = dict(rates=rates,score=st.geometric_mean(rates),
+            print("PROFILE", name, "mixed16 RPS/mean", med(6,0), med(6,1),
+                  "8conns JSON RPS/mean/p99", med(7,0), med(7,1), med(7,2),
+                  "CPU ns/req", [med(i,3) for i in range(8)])
+        rows[name] = dict(rates=rates,low=[[med(i,j) for j in range(3)] for i in (4,5)],score=st.geometric_mean(rates),
                           mean=[med(i,1) for i in range(4)],p99=[med(i,2) for i in range(4)],
                           peak=max(s["rss"] for s in samples))
     order = sorted(rows,key=lambda k:rows[k]["score"],reverse=True)
@@ -168,6 +180,12 @@ def rank(pool, label):
     for n in order:
         r = rows[n]
         report(f"| {n} | "+ " | ".join(map(str,r["rates"])) + f" | {r['score']:.0f} | {r['mean']} | {r['p99'][:2]} | {r['peak']} |")
+    report()
+    report("### Plain HTTP, no pipeline")
+    report("| Server | RPS 24 | Mean us | p99 us | RPS 48 | Mean us | p99 us |")
+    report("|---|---:|---:|---:|---:|---:|---:|")
+    for n in sorted(order,key=lambda n:rows[n]["low"][1][0],reverse=True):
+        report(f"| {n} | "+" | ".join(str(v) for triple in rows[n]["low"] for v in triple)+" |")
     report()
     (OUT/f"{label}.json").write_text(json.dumps(rows,indent=2))
     return order
@@ -179,7 +197,7 @@ def run(names, rounds, duration, label):
             if n not in pool:
                 continue
             try:
-                sample = trial(n,label+str(i),NAMES.index(n)+20*i,duration)
+                sample = trial(n,label+str(i),entries.index(n)+20*i,duration)
                 pool[n].append(sample)
             except Exception as e:
                 unavailable[n] = str(e)[:450]
@@ -187,15 +205,17 @@ def run(names, rounds, duration, label):
                 del pool[n]
     return rank(pool,label)
 
-report("HTTP/1.1 loopback, 2 workers, 96 connections, 2 wrk threads. Each JSON handler serializes per request. Native response headers vary. Pipeline latency per batch. None means unavailable.")
+report(f"Server CPU set {mask}. Two unrestricted wrk threads. Chttp uses musl performance and pinned workers. Balanced is an unranked Chttp reference. Diagnostic rows use 24 and 48 connections.")
+report("HTTP/1.1 loopback, 2 workers, 96 connections for the four ranked cases. Each JSON handler serializes per request. Native response headers vary. Pipeline latency per batch. None means unavailable.")
 report("Top five by geometric mean of four median RPS values qualify. Two 2s heats in reverse order. Three independent 4s finals with alternating order.")
-random.Random(89).shuffle(NAMES)
-qualified = run(NAMES,2,2,"Qualifying")
+entries = NAMES + ["Balanced"]
+random.Random(89).shuffle(entries)
+qualified = [n for n in run(entries,2,2,"Qualifying") if n != "Balanced"]
 final = run(qualified[:5],3,4,"Final")
 if "Chttp" in qualified[5:]:
     trial("Chttp","Profile",99,4)
 report("Outside top five: " + ", ".join(qualified[5:]))
 report("Unranked (missing, invalid or interrupted): " + ", ".join(unavailable))
 (OUT/"unranked.json").write_text(json.dumps(unavailable,indent=2))
-if len(qualified) != len(NAMES) or "Chttp" not in qualified or len(final)<5:
+if unavailable or len(qualified) != len(NAMES) or "Chttp" not in qualified or len(final)<5:
     raise SystemExit("Incomplete comparison")

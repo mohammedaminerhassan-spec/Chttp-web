@@ -4,12 +4,17 @@ cd benchmarks/arena/champions
 mkdir -p out
 case "$1" in
   Chttp)
-    sudo apt-get install -y liburing-dev lld ninja-build
-    # The build runner may have a different CPU from the measuring runner.
-    sed -i 's/set(CHTTP_NATIVE_ARCH ON/set(CHTTP_NATIVE_ARCH OFF/' ../chttp/CMakeLists.txt
-    CC=clang CXX=clang++ cmake -S ../chttp -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCHTTP_NATIVE_ARCH=OFF
-    cmake --build build --parallel 3
-    cp build/bench_chttp out/Chttp ;;
+    sudo apt-get install -y llvm-19 ninja-build
+    for profile in Chttp Balanced; do
+      perf=OFF
+      if [[ "$profile" == Chttp ]]; then perf=ON; fi
+      cmake -S ../chttp -B "build-$profile" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/../../../cmake/zig-musl.cmake" \
+        -DCHTTP_MAX_PERFORMANCE="$perf" -DCHTTP_ENABLE_LTO=ON
+      cmake --build "build-$profile" --target bench_chttp --parallel 3
+      cp "build-$profile/bench_chttp" "out/$profile"
+      file "out/$profile"
+    done ;;
   uWebSockets)
     sudo apt-get install -y rapidjson-dev lld
     git clone --depth 1 --branch v20.51.0 https://github.com/uNetworking/uWebSockets.git uws
