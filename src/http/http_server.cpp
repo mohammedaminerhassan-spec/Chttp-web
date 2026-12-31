@@ -1302,6 +1302,11 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
     if (data != w->recv_buf.data() || conn->inc || conn->partial_rx) w->get_size = 0;
     std::string_view previous_get(w->get_key, w->get_size);
     const RouteEntry* previous_entry = w->get_entry;
+    // One extra exact match for alternating routes in this read only.
+    // No request views from this slot survive a buffer change.
+    std::string_view alternate_get, alternate_path;
+    Header alternate_host{};
+    const RouteEntry* alternate_entry = nullptr;
     while (offset < len && conn->state == ConnState::Http) {
         std::string_view view(reinterpret_cast<const char*>(data + offset), len - offset);
 
@@ -1309,7 +1314,28 @@ void HttpServer::process_http(Connection* conn, std::uint8_t* data, std::size_t 
         ParseResult pr = ParseResult::Incomplete;
         bool parsed_inc = false;
 
-        const bool repeated = !previous_get.empty() && view.starts_with(previous_get);
+        bool repeated = !previous_get.empty() && view.starts_with(previous_get);
+        if (!repeated && offset && !previous_get.empty() && previous_entry &&
+            !has_mw && req.minor_version == 1 && req.params.empty() &&
+            req.headers.size() == 1 && req.target == req.path && req.query.empty() &&
+            simd::eq_icase(req.headers[0].name, "host")) {
+            // Both views describe complete, bodyless HTTP/1.1 GETs with only
+            // Host. Restore every field that may differ, then run the handler.
+            if (alternate_entry && view.starts_with(alternate_get)) {
+                std::swap(previous_get, alternate_get);
+                std::swap(previous_entry, alternate_entry);
+                std::swap(req.path, alternate_path);
+                req.target = req.path;
+                std::swap(req.headers[0], alternate_host);
+                w->get_size = 0;
+                repeated = true;
+            } else {
+                alternate_get = previous_get;
+                alternate_path = req.path;
+                alternate_host = req.headers[0];
+                alternate_entry = previous_entry;
+            }
+        }
         bool dispatched = false;
         if (CHTTP_LIKELY(repeated)) {
             consumed = previous_get.size();

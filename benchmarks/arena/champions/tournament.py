@@ -16,7 +16,7 @@ GO = ["fasthttp", "Fiber", "Gin", "net-http"]
 NAMES = ["Chttp", "H2O", "May", "Drogon", "uWebSockets", "Cinatra",
          "Actix", "Hyper", "Axum", "Kestrel", "Vertx", "Ntex", *GO]
 CASES = [("plaintext", 1), ("json", 1), ("plaintext", 16), ("json", 16)]
-results, unavailable = {}, {}
+unavailable = {}
 summary = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
 def report(line=""):
     print(line)
@@ -77,6 +77,9 @@ def load(port, path, depth, seconds, conns=96):
 
 def micros(value):
     match = re.fullmatch(r"([\d.]+)(us|ms|s|ns)",value)
+    if not match:
+        print("Unavailable wrk latency sample", repr(value))
+        return None
     v = float(match[1])*dict(us=1,ms=1000,s=1000000,ns=.001)[match[2]]
     return v or None
 
@@ -126,8 +129,11 @@ def trial(name, stage, idx, seconds):
                 rate = float(re.search(r"Requests/sec:\s+([\d.]+)",raw)[1])
                 if rate <= 0 or proc.poll() is not None:
                     raise RuntimeError("no completions or exited")
-                row.append([rate,micros(re.search(r"Latency\s+(\S+)",raw)[1]),
-                            micros(re.search(r"99%\s+(\S+)",raw)[1]),round(1e9*elapsed/count)])
+                def latency(pattern):
+                    m = re.search(pattern,raw)
+                    return micros(m[1]) if m else None
+                row.append([rate,latency(r"Latency\s+(\S+)"),
+                            latency(r"99%\s+(\S+)"),round(1e9*elapsed/count)])
             rss = int(re.search(r"VmHWM:\s+(\d+)",Path(f"/proc/{proc.pid}/status").read_text())[1])
             data = dict(row=row,rss=rss,headers=headers)
             tag.with_suffix(".json").write_text(json.dumps(data))
@@ -191,5 +197,5 @@ if "Chttp" in qualified[5:]:
 report("Outside top five: " + ", ".join(qualified[5:]))
 report("Unranked (missing, invalid or interrupted): " + ", ".join(unavailable))
 (OUT/"unranked.json").write_text(json.dumps(unavailable,indent=2))
-if "Chttp" not in qualified or len(final)<5:
+if len(qualified) != len(NAMES) or "Chttp" not in qualified or len(final)<5:
     raise SystemExit("Incomplete comparison")

@@ -12,7 +12,7 @@ class Server {
                 switch (req.path()) {
                     case "/plaintext" -> r.putHeader("Content-Type", "text/plain").end("Hello, World!");
                     case "/json" -> r.putHeader("Content-Type", "application/json")
-                        .end(new JsonObject().put("message","Hello, World!").encodeToBuffer());
+                        .end(new JsonObject().put("message","Hello, World!").encode());
                     default -> r.setStatusCode(404).end();
                 }
             }).listen(Integer.parseInt(System.getenv("PORT")), "127.0.0.1");

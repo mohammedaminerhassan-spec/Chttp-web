@@ -16,7 +16,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '9e9b94679d16e456da371c652579938faa692d03'
+        default: '3e51d328acfd661fa21b0a5a13df9434077c1eb1'
 
 permissions:
   contents: read
@@ -90,7 +90,7 @@ jobs:
       BENCH_PGO: ${{ inputs.pgo || contains(github.event.head_commit.message, '[bench-pgo]') }}
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '9e9b94679d16e456da371c652579938faa692d03' }}
+      BASELINE: ${{ inputs.baseline || '3e51d328acfd661fa21b0a5a13df9434077c1eb1' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -151,7 +151,7 @@ jobs:
           run_trial() {
             local version=$1 spin=$2 mode=$3 workers=$4
             local -a opts=()
-            local kinds=(plain-32 plain pipeline json json-x16)
+            local kinds=(plain-32 plain pipeline json json-x16 mixed16)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
             local clients=2
             if [[ "$mode" == sweep* ]]; then
@@ -254,6 +254,7 @@ jobs:
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
               if [[ "$kind" == json ]]; then path=json; fi
+              if [[ "$kind" == mixed16 ]]; then args=(-s benchmarks/arena/champions/mixed.lua); fi
               if [[ "$kind" == *-x* ]]; then
                 if [[ "$kind" == json-* ]]; then path=json; fi
                 args=(-s benchmarks/arena/pipeline.lua)

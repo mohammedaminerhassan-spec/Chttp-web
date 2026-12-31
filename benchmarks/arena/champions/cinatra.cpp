@@ -19,12 +19,12 @@ int main() {
     coro_http_server server(threads, port, "127.0.0.1");
 
     server.set_http_handler<GET>("/plaintext", [](coro_http_request&, coro_http_response& resp) {
-        resp.set_content_type<resp_content_type::txt>();
+        resp.add_header("Content-Type", "text/plain");
         resp.set_status_and_content(status_type::ok, "Hello, World!");
     });
 
     server.set_http_handler<GET>("/json", [](coro_http_request&, coro_http_response& resp) {
-        resp.set_content_type<resp_content_type::json>();
+        resp.add_header("Content-Type", "application/json");
         resp.set_status_and_content(status_type::ok, encode_message());
     });
 

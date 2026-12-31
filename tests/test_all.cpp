@@ -1847,6 +1847,12 @@ static void test_pipeline_response_changes() {
     cfg.threads = 1;
     cfg.send_server_header = true;
     HttpServer server(cfg);
+    server.router().get("/one", [](const HttpRequest& req, Response& res) {
+        res.text(req.path == "/one" ? req.get_header("Host") : "bad");
+    });
+    server.router().get("/longer", [](const HttpRequest& req, Response& res) {
+        res.text(req.get_header("Host") == "beta" ? req.target : "bad");
+    });
     server.router().get("/vary", [](const HttpRequest&, Response& res) {
         static thread_local unsigned index = 0;
         ++index;
@@ -1891,6 +1897,30 @@ static void test_pipeline_response_changes() {
         CHECK(used > 0 && response.status_code == (i == 5 ? 201 : 200));
         CHECK(response.get_header("X-Changed") == (i == 5 ? "yes" : ""));
         CHECK(response.body == (i == 5 ? "changed" : std::string(i == 3 ? 100 : i == 4 ? 9 : i >= 8 ? 128 : 23, '0' + i)));
+        wire.erase(0, used);
+    }
+    CHECK(wire.empty());
+    request.clear();
+    std::vector<std::string> expected;
+    for (int i = 0; i < 24; ++i) {
+        std::string target = i == 16 ? "/longer?a=1" : i % 2 ? "/one" : "/longer";
+        std::string host = i == 11 ? "changed" : i % 2 ? "alpha" : "beta";
+        request += "GET " + target + " HTTP/1.1\r\nHost: " + host + "\r\n\r\n";
+        expected.push_back(i % 2 ? host : target);
+    }
+    sent = 0;
+    CHECK(socket.send_all_blocking(reinterpret_cast<const std::uint8_t*>(request.data()),
+                                   request.size(), sent));
+    for (const auto& body : expected) {
+        HttpResponseView response;
+        std::size_t used = 0;
+        while (Http1Parser::parse_response(wire, response, used) == ParseResult::Incomplete) {
+            std::uint8_t buf[512];
+            std::size_t n = 0;
+            if (socket.recv_some(buf, sizeof(buf), n) != IoResult::Ok || !n) break;
+            wire.append(reinterpret_cast<const char*>(buf), n);
+        }
+        CHECK(used > 0 && response.status_code == 200 && response.body == body);
         wire.erase(0, used);
     }
     CHECK(wire.empty());
