@@ -5,6 +5,10 @@ on:
     paths-ignore: ['benchmarks/techempower/**', '.github/workflows/techempower.yml', '**.md']
   workflow_dispatch:
     inputs:
+      sweep:
+        description: Compare pipeline depths and client concurrency at 96 connections
+        type: boolean
+        default: false
       pgo:
         description: Compare Release against profile-guided Release on the same source
         type: boolean
@@ -12,7 +16,7 @@ on:
       baseline:
         description: Baseline commit SHA
         required: true
-        default: '22c838c87b3576ccfad15da47c24a486169b5e34'
+        default: '9e9b94679d16e456da371c652579938faa692d03'
 
 permissions:
   contents: read
@@ -82,10 +86,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      BENCH_SWEEP: ${{ inputs.sweep || contains(github.event.head_commit.message, '[bench-sweep]') }}
       BENCH_PGO: ${{ inputs.pgo || contains(github.event.head_commit.message, '[bench-pgo]') }}
       CC: clang
       CXX: clang++
-      BASELINE: ${{ inputs.baseline || '22c838c87b3576ccfad15da47c24a486169b5e34' }}
+      BASELINE: ${{ inputs.baseline || '9e9b94679d16e456da371c652579938faa692d03' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -135,7 +140,7 @@ jobs:
           if [[ "$BENCH_PGO" == true ]]; then
             echo "Same revision. Base is Release. Candidate is Clang PGO Release." >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "Shared host, two wrk threads unless marked load3. Each row is one 3s trial. Layout shows server worker count. Pipeline latency is per batch (default depth 16). Zero percentiles from wrk are unavailable. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
+          echo "Two wrk threads by default. The number after load or sweep denotes wrk threads. Each row is one 3s trial. Layout shows server worker count. Pipeline latency is per batch (default depth 16). Zero percentiles from wrk are unavailable. RSS is the process high-water mark so far." >> "$GITHUB_STEP_SUMMARY"
           {
             echo
             echo '| Revision | Workers | Spin limit | Headers | Test | Connections | RPS | Mean | p99 | Server CPU ns/req | Peak KiB |'
@@ -149,6 +154,11 @@ jobs:
             local kinds=(plain-32 plain pipeline json json-x16)
             if [[ "$mode" == headers ]]; then opts+=(HTTP_HEADERS=1); fi
             local clients=2
+            if [[ "$mode" == sweep* ]]; then
+              clients=${mode#sweep}
+              opts+=(HTTP_HEADERS=1)
+              kinds=(pipeline json-x16 json-x64 json-x128 json-x256 plain-x256)
+            fi
             if [[ "$mode" == load3 ]]; then
               clients=3
               opts+=(HTTP_HEADERS=1)
@@ -217,10 +227,29 @@ jobs:
             else
               wrk -t2 -c256 -d2s "$url/plaintext" >/dev/null
             fi
+            if [[ "$mode" == sweep* ]]; then
+              # Verify the full stream separately from wrk's timing.
+              python3 - <<'PY'
+          import http.client, socket
+          with socket.create_connection(("127.0.0.1", 18200), timeout=5) as sock:
+              requests = [("json", b'{"message":"Hello, World!"}')] * 256
+              requests += [("plaintext", b"Hello, World!")] * 256
+              sock.sendall(b"".join(f"GET /{p} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+                                    for p, _ in requests))
+              with sock.makefile("rb") as stream:
+                  for path, expected in requests:
+                      assert stream.readline().startswith(b"HTTP/1.1 200 ")
+                      headers = http.client.parse_headers(stream)
+                      assert headers["Server"] == "Chttp" and headers["Date"]
+                      assert int(headers["Content-Length"]) == len(expected)
+                      assert stream.read(len(expected)) == expected
+          PY
+            fi
             for kind in "${kinds[@]}"; do
               local -a args=() script_args=()
               local path=plaintext
               local conns=256
+              if [[ "$mode" == sweep* ]]; then conns=96; fi
               if [[ "$mode" == load3 ]]; then conns=255; fi
               if [[ "$kind" == plain-32 ]]; then conns=32; fi
               if [[ "$kind" == pipeline ]]; then args=(-s benchmarks/arena/pipeline.lua); fi
@@ -266,6 +295,13 @@ jobs:
           cpus=$(nproc)
           reduced=$((cpus > 2 ? cpus - 2 : 1))
           for version in base candidate candidate base; do
+            if [[ "$BENCH_SWEEP" == true ]]; then
+              run_trial "$version" 32 sweep2 "$reduced"
+              run_trial "$version" 32 sweep3 "$reduced"
+              run_trial "$version" 32 sweep4 "$reduced"
+              run_trial "$version" 32 sweep3 1
+              continue
+            fi
             run_trial "$version" 32 headers "$cpus"
             run_trial "$version" 32 headers "$reduced"
             run_trial "$version" 32 api "$reduced"
