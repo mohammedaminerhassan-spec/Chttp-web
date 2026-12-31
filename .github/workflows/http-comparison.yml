@@ -14,6 +14,52 @@ permissions:
   contents: read
 
 jobs:
+  quic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    container: debian:trixie-slim
+    steps:
+      - name: Install HTTP/3 toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git g++ cmake ninja-build pkg-config libssl-dev libnghttp3-dev openssl caddy
+      - uses: actions/checkout@v5
+      - name: Build with native QUIC support
+        run: |
+          cmake -S . -B quic-build -G Ninja -DCHTTP_ENABLE_HTTP3=ON -DCHTTP_ENABLE_LTO=OFF -DCHTTP_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Debug
+          cmake --build quic-build --target chttp_h3_test --parallel 3
+      - name: Verify QUIC, cancellation, certificate checks and asynchronous TLS
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '127.0.0.1 chttp.test' >> /etc/hosts
+          tmp=$(mktemp -d)
+          mkdir "$tmp/www"
+          head -c 524288 /dev/zero | tr '\000' x > "$tmp/www/data"
+          printf ready > "$tmp/www/ready"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=chttp.test -addext subjectAltName=DNS:chttp.test \
+            -out "$tmp/cert.pem" -keyout "$tmp/key.pem"
+          cat > "$tmp/Caddyfile" <<EOF
+          {
+              admin off
+              auto_https off
+          }
+          https://chttp.test:9443 {
+              bind 127.0.0.1
+              tls $tmp/cert.pem $tmp/key.pem
+              root * $tmp/www
+              file_server
+          }
+          EOF
+          caddy run --config "$tmp/Caddyfile" --adapter caddyfile &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do
+            if (echo > /dev/tcp/127.0.0.1/9443) 2>/dev/null; then break; fi
+            sleep .1
+          done
+          SSL_CERT_FILE="$tmp/cert.pem" timeout 40 quic-build/chttp_h3_test
   compare:
     runs-on: ubuntu-latest
     timeout-minutes: 20

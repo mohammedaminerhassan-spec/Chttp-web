@@ -21,6 +21,9 @@
 #include "chttp/http/http_server.hpp"
 #include "chttp/http/http_client.hpp"
 #include "chttp/http/async_client.hpp"
+#ifdef CHTTP_ENABLE_HTTP3
+#include "chttp/http/http3_client.hpp"
+#endif
 
 // WebSocket (RFC 6455 + AVX2/SSE2 SIMD + BroadcastHub + WsClient)
 #include "chttp/ws/websocket.hpp"
