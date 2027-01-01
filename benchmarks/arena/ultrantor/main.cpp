@@ -2,6 +2,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -121,23 +122,17 @@ int main()
         HttpMethod::kGet,
         "/json",
         [](const HttpRequestView &, HttpResponseWriter &res) {
-#if ULTRANTOR_ENABLE_FAST_JSON
-            char docPool[512];
-            char outPool[256];
-            json::YyJsonMutDoc doc(docPool, sizeof(docPool));
-            if (auto *obj = doc.createObj())
-            {
-                doc.addStr(obj, "message", "Hello, World!");
-                std::size_t outLen = 0;
-                if (char *out =
-                        doc.writeWithPool(outLen, outPool, sizeof(outPool)))
-                {
-                    res.sendJson(std::string_view(out, outLen));
-                    return;
-                }
-            }
-#endif
-            res.sendJson("{\"message\":\"Hello, World!\"}");
+            constexpr std::string_view kPrefix = "{\"message\":\"";
+            constexpr std::string_view kMsg = "Hello, World!";
+            constexpr std::string_view kSuffix = "\"}";
+            char buf[64];
+            std::memcpy(buf, kPrefix.data(), kPrefix.size());
+            std::memcpy(buf + kPrefix.size(), kMsg.data(), kMsg.size());
+            std::memcpy(buf + kPrefix.size() + kMsg.size(),
+                        kSuffix.data(),
+                        kSuffix.size());
+            res.sendJson(std::string_view(
+                buf, kPrefix.size() + kMsg.size() + kSuffix.size()));
         });
 
     server.start();

@@ -36,8 +36,8 @@ jobs:
 
           cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=OFF -DULTRANTOR_SECURITY_MODE=OFF \
-            -DULTRANTOR_ENABLE_FAST_JSON=ON -DULTRANTOR_MINIMAL_RAM=ON
+            -DULTRANTOR_PERFORMANCE_MODE=ON -DULTRANTOR_SECURITY_MODE=OFF \
+            -DULTRANTOR_ENABLE_FAST_JSON=ON
           cmake --build build-ultrantor -j$(nproc)
 
       - name: Run HTTP/1.1 + Pipelined x16 + JSON + RSS arena benchmark
