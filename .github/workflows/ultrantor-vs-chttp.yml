@@ -24,35 +24,23 @@ jobs:
           repository: mohammedaminerhassan-spec/ultrantor
           path: ultrantor
 
-      - name: Install tools (wrk, openssl, python3)
+      - name: Install tools (wrk, python3)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake ninja-build wrk libssl-dev python3
+          sudo apt-get install -y -qq build-essential cmake ninja-build wrk python3
 
-      - name: Build Chttp-web and ultrantor (eco/beast/sec)
+      - name: Build Chttp-web and ultrantor
         run: |
           cmake -S Chttp-web/benchmarks/arena/chttp -B build-chttp -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-chttp -j$(nproc)
 
-          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-eco -G Ninja \
+          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
             -DULTRANTOR_PERFORMANCE_MODE=OFF -DULTRANTOR_SECURITY_MODE=OFF \
             -DULTRANTOR_ENABLE_FAST_JSON=ON -DULTRANTOR_MINIMAL_RAM=ON
-          cmake --build build-ultrantor-eco -j$(nproc)
+          cmake --build build-ultrantor -j$(nproc)
 
-          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-beast -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=ON -DULTRANTOR_SECURITY_MODE=OFF \
-            -DULTRANTOR_ENABLE_FAST_JSON=ON
-          cmake --build build-ultrantor-beast -j$(nproc)
-
-          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-sec -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=ON -DULTRANTOR_SECURITY_MODE=ON \
-            -DULTRANTOR_ENABLE_FAST_JSON=ON
-          cmake --build build-ultrantor-sec -j$(nproc)
-
-      - name: Run real HTTP/1.1 + Pipelined x16 + JSON + RSS arena benchmark
+      - name: Run HTTP/1.1 + Pipelined x16 + JSON + RSS arena benchmark
         run: |
           cat <<'EOF' > /tmp/pipeline16.lua
           local r = {}
@@ -74,10 +62,8 @@ jobs:
           WRK_THREADS = 2
 
           TARGETS = [
-              ("Chttp-web (C++20)",        "build-chttp/bench_chttp",                  18080),
-              ("ultrantor (eco-nosec)",    "build-ultrantor-eco/ultrantor_bench",      18081),
-              ("ultrantor (beast-nosec)",  "build-ultrantor-beast/ultrantor_bench",    18082),
-              ("ultrantor (beast-sec)",    "build-ultrantor-sec/ultrantor_bench",      18083),
+              ("Chttp-web (C++20)",  "build-chttp/bench_chttp",          18080),
+              ("ultrantor (C++20)",  "build-ultrantor/ultrantor_bench",  18081),
           ]
 
           def read_rss_kb(pid):
@@ -103,21 +89,6 @@ jobs:
               if unit == "s":
                   return val * 1_000_000.0
               return val
-
-          def run_wrk(url, lua=None):
-              cmd = ["wrk", f"-t{WRK_THREADS}", f"-c{CONNS}", f"-d{DURATION}", "--latency"]
-              if lua:
-                  cmd += ["-s", lua]
-              cmd.append(url)
-              out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
-              print(out, flush=True)
-              rps_m = re.search(r"Requests/sec:\s*([0-9.]+)", out)
-              lat_m = re.search(r"^\s*Latency\s+(\S+)", out, re.MULTILINE)
-              p99_m = re.search(r"^\s*99%\s+(\S+)", out, re.MULTILINE)
-              rps = float(rps_m.group(1)) if rps_m else 0.0
-              lat = lat_m.group(1) if lat_m else "n/a"
-              p99 = p99_m.group(1) if p99_m else "n/a"
-              return rps, lat, p99
 
           def run_wrk_with_peak(url, pid, lua=None):
               cmd = ["wrk", f"-t{WRK_THREADS}", f"-c{CONNS}", f"-d{DURATION}", "--latency"]
@@ -179,15 +150,14 @@ jobs:
                   "pt_p99": pt_p99,
                   "pipe_rps": pipe_rps,
                   "js_rps": js_rps,
-                  "js_lat": js_lat,
                   "idle_mb": idle_kb / 1024.0,
                   "peak_mb": peak_kb / 1024.0,
               })
 
           def medal_map(key, reverse=True):
-              medals = ["🥇", "🥈", "🥉"]
+              medals = ["🥇", "🥈"]
               ordered = sorted(results, key=lambda r: r[key], reverse=reverse)
-              return {r["name"]: medals[i] for i, r in enumerate(ordered[:3])}
+              return {r["name"]: medals[i] for i, r in enumerate(ordered[:2])}
 
           m_pt_rps = medal_map("pt_rps", True)
           m_pt_lat = medal_map("pt_lat_us", False)
