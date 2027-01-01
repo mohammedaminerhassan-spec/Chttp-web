@@ -23,6 +23,7 @@ jobs:
         with:
           repository: mohammedaminerhassan-spec/ultrantor
           path: ultrantor
+          # latest main (cbb91e0+: zero-spin, no redundant keep-alive, branchless writeRaw)
 
       - name: Install tools (wrk, python3)
         run: |
