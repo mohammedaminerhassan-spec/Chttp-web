@@ -181,6 +181,7 @@ jobs:
               "",
               f"- **Host CPUs:** `{CPUS}` cores (`{cpu_model}`)",
               f"- **Config:** `THREADS={CPUS}`, `CONNS={CONNS}`, `DURATION={DURATION}`, `WRK_THREADS={WRK_THREADS}`",
+              f"- **ultrantor rev:** `{subprocess.check_output(['git', '-C', 'ultrantor', 'rev-parse', '--short', 'HEAD'], text=True).strip()}`",
               "- **Pipelining:** 16 requests/batch via `wrk` Lua script",
               "",
               "| Framework | Plaintext RPS | Plaintext Avg Latency | Plaintext P99 | Pipelined x16 RPS | JSON RPS | Idle RSS | Sampled Peak RSS |",
