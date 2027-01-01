@@ -1,4 +1,4 @@
-name: Ultrantor vs Chttp Benchmark
+name: Ultrantor vs Chttp Arena Benchmark
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
       - "benchmarks/arena/ultrantor/**"
 
 jobs:
-  compare:
+  arena:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -24,12 +24,12 @@ jobs:
           repository: mohammedaminerhassan-spec/ultrantor
           path: ultrantor
 
-      - name: Install tools (wrk, openssl)
+      - name: Install tools (wrk, openssl, python3)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential cmake ninja-build wrk libssl-dev
+          sudo apt-get install -y -qq build-essential cmake ninja-build wrk libssl-dev python3
 
-      - name: Build both frameworks (Chttp + ultrantor modes)
+      - name: Build Chttp-web and ultrantor (eco/beast/sec)
         run: |
           cmake -S Chttp-web/benchmarks/arena/chttp -B build-chttp -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-chttp -j$(nproc)
@@ -52,106 +52,187 @@ jobs:
             -DULTRANTOR_ENABLE_FAST_JSON=ON
           cmake --build build-ultrantor-sec -j$(nproc)
 
-      - name: Run real HTTP/1.1 plaintext + JSON + latency + RAM benchmark
+      - name: Run real HTTP/1.1 + Pipelined x16 + JSON + RSS arena benchmark
         run: |
-          set -e
-          mkdir -p results
+          cat <<'EOF' > /tmp/pipeline16.lua
+          local r = {}
+          for i = 1, 16 do
+            r[i] = wrk.format("GET", "/plaintext")
+          end
+          local req = table.concat(r)
+          request = function()
+            return req
+          end
+          EOF
 
-          parse_wrk() {
-            local file="$1"
-            local prefix="$2"
-            local key="$3"
-            local rps=$(awk '/Requests\/sec:/ {print $2}' "$file")
-            local xfer=$(awk '/Transfer\/sec:/ {print $2}' "$file")
-            local avg=$(awk '/^[[:space:]]*Latency[[:space:]]/ {print $2; exit}' "$file")
-            local max=$(awk '/^[[:space:]]*Latency[[:space:]]/ {print $4; exit}' "$file")
-            local p50=$(awk '/^[[:space:]]*50%/ {print $2; exit}' "$file")
-            local p75=$(awk '/^[[:space:]]*75%/ {print $2; exit}' "$file")
-            local p90=$(awk '/^[[:space:]]*90%/ {print $2; exit}' "$file")
-            local p99=$(awk '/^[[:space:]]*99%/ {print $2; exit}' "$file")
-            local errs=$(awk '/Socket errors:/ {print $0; exit}' "$file")
-            echo "${prefix}_RPS=${rps:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_XFER=${xfer:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_AVG=${avg:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_P50=${p50:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_P75=${p75:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_P90=${p90:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_P99=${p99:-N/A}" >> "results/${key}.env"
-            echo "${prefix}_MAX=${max:-N/A}" >> "results/${key}.env"
-            if [ -n "$errs" ]; then
-              echo "${prefix}_ERR=yes" >> "results/${key}.env"
-            else
-              echo "${prefix}_ERR=0" >> "results/${key}.env"
-            fi
-          }
+          python3 - <<'PYEOF'
+          import os, re, subprocess, time, signal
 
-          run_one() {
-            local key="$1"
-            local label="$2"
-            local bin="$3"
-            local port="$4"
-            : > "results/${key}.env"
-            local bin_kb=$(du -k "$bin" | awk '{print $1}')
-            echo "BIN_KB=${bin_kb}" >> "results/${key}.env"
+          CPUS = os.cpu_count() or 4
+          CONNS = 256
+          DURATION = "5s"
+          WRK_THREADS = 2
 
-            PORT="$port" THREADS="$(nproc)" "$bin" &
-            local pid=$!
-            sleep 0.5
-            local idle_rss=$(ps -o rss= -p "$pid" | tr -d ' ')
-            echo "IDLE_RSS=${idle_rss:-N/A}" >> "results/${key}.env"
+          TARGETS = [
+              ("Chttp-web (C++20)",        "build-chttp/bench_chttp",                  18080),
+              ("ultrantor (eco-nosec)",    "build-ultrantor-eco/ultrantor_bench",      18081),
+              ("ultrantor (beast-nosec)",  "build-ultrantor-beast/ultrantor_bench",    18082),
+              ("ultrantor (beast-sec)",    "build-ultrantor-sec/ultrantor_bench",      18083),
+          ]
 
-            # Warmup (excluded from numbers)
-            wrk -t2 -c64 -d1s "http://127.0.0.1:${port}/plaintext" > /dev/null 2>&1 || true
+          def read_rss_kb(pid):
+              try:
+                  with open(f"/proc/{pid}/status") as f:
+                      for line in f:
+                          if line.startswith("VmRSS:"):
+                              return int(line.split()[1])
+              except Exception:
+                  pass
+              return 0
 
-            echo "===== $label (/plaintext) ====="
-            wrk -t2 -c64 -d5s --latency "http://127.0.0.1:${port}/plaintext" | tee "results/${key}_pt.txt"
-            parse_wrk "results/${key}_pt.txt" "PT" "$key"
+          def parse_latency_us(s):
+              if not s:
+                  return float("inf")
+              m = re.match(r"([0-9.]+)\s*(us|ms|s)", s)
+              if not m:
+                  return float("inf")
+              val = float(m.group(1))
+              unit = m.group(2)
+              if unit == "ms":
+                  return val * 1000.0
+              if unit == "s":
+                  return val * 1_000_000.0
+              return val
 
-            echo "===== $label (/json) ====="
-            wrk -t2 -c64 -d5s --latency "http://127.0.0.1:${port}/json" | tee "results/${key}_js.txt"
-            parse_wrk "results/${key}_js.txt" "JS" "$key"
+          def run_wrk(url, lua=None):
+              cmd = ["wrk", f"-t{WRK_THREADS}", f"-c{CONNS}", f"-d{DURATION}", "--latency"]
+              if lua:
+                  cmd += ["-s", lua]
+              cmd.append(url)
+              out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+              print(out, flush=True)
+              rps_m = re.search(r"Requests/sec:\s*([0-9.]+)", out)
+              lat_m = re.search(r"^\s*Latency\s+(\S+)", out, re.MULTILINE)
+              p99_m = re.search(r"^\s*99%\s+(\S+)", out, re.MULTILINE)
+              rps = float(rps_m.group(1)) if rps_m else 0.0
+              lat = lat_m.group(1) if lat_m else "n/a"
+              p99 = p99_m.group(1) if p99_m else "n/a"
+              return rps, lat, p99
 
-            local load_rss=$(ps -o rss= -p "$pid" | tr -d ' ')
-            echo "LOAD_RSS=${load_rss:-N/A}" >> "results/${key}.env"
+          def run_wrk_with_peak(url, pid, lua=None):
+              cmd = ["wrk", f"-t{WRK_THREADS}", f"-c{CONNS}", f"-d{DURATION}", "--latency"]
+              if lua:
+                  cmd += ["-s", lua]
+              cmd.append(url)
+              proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              peak = read_rss_kb(pid)
+              while proc.poll() is None:
+                  r = read_rss_kb(pid)
+                  if r > peak:
+                      peak = r
+                  time.sleep(0.05)
+              out = proc.stdout.read()
+              print(out, flush=True)
+              rps_m = re.search(r"Requests/sec:\s*([0-9.]+)", out)
+              lat_m = re.search(r"^\s*Latency\s+(\S+)", out, re.MULTILINE)
+              p99_m = re.search(r"^\s*99%\s+(\S+)", out, re.MULTILINE)
+              return (
+                  float(rps_m.group(1)) if rps_m else 0.0,
+                  lat_m.group(1) if lat_m else "n/a",
+                  p99_m.group(1) if p99_m else "n/a",
+                  peak,
+              )
 
-            kill -TERM "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            sleep 0.5
-          }
+          results = []
+          for name, binary, port in TARGETS:
+              print(f"\n================ {name} (:{port}) ================", flush=True)
+              env = os.environ.copy()
+              env["PORT"] = str(port)
+              env["THREADS"] = str(CPUS)
+              srv = subprocess.Popen([binary], env=env)
+              time.sleep(0.8)
+              if srv.poll() is not None:
+                  print(f"ERROR: {name} exited early with code {srv.returncode}", flush=True)
+                  continue
+              idle_kb = read_rss_kb(srv.pid)
+              peak_kb = idle_kb
 
-          run_one "chttp" "Chttp-web" "build-chttp/bench_chttp" 18080
-          run_one "eco" "ultrantor (eco-nosec)" "build-ultrantor-eco/ultrantor_bench" 18081
-          run_one "beast" "ultrantor (beast-nosec)" "build-ultrantor-beast/ultrantor_bench" 18082
-          run_one "sec" "ultrantor (beast-sec)" "build-ultrantor-sec/ultrantor_bench" 18083
+              pt_rps, pt_lat, pt_p99, p1 = run_wrk_with_peak(f"http://127.0.0.1:{port}/plaintext", srv.pid)
+              peak_kb = max(peak_kb, p1)
+              pipe_rps, _, _, p2 = run_wrk_with_peak(f"http://127.0.0.1:{port}/plaintext", srv.pid, "/tmp/pipeline16.lua")
+              peak_kb = max(peak_kb, p2)
+              js_rps, js_lat, js_p99, p3 = run_wrk_with_peak(f"http://127.0.0.1:{port}/json", srv.pid)
+              peak_kb = max(peak_kb, p3)
 
-          getv() {
-            awk -F= -v k="$2" '$1==k {print $2; exit}' "results/$1.env"
-          }
+              srv.send_signal(signal.SIGTERM)
+              try:
+                  srv.wait(timeout=3)
+              except subprocess.TimeoutExpired:
+                  srv.kill()
+              time.sleep(0.5)
 
-          {
-            echo "## Ultrantor vs Chttp-web — Real HTTP/1.1 & JSON Results (same runner)"
-            echo ""
-            echo "| Benchmark / Metric | Chttp-web | ultrantor (eco-nosec) | ultrantor (beast-nosec) | ultrantor (beast-sec) |"
-            echo "|---|---:|---:|---:|---:|"
-            echo "| **Plaintext RPS** | $(getv chttp PT_RPS) | $(getv eco PT_RPS) | $(getv beast PT_RPS) | $(getv sec PT_RPS) |"
-            echo "| Plaintext Transfer/sec | $(getv chttp PT_XFER) | $(getv eco PT_XFER) | $(getv beast PT_XFER) | $(getv sec PT_XFER) |"
-            echo "| Plaintext Latency Avg | $(getv chttp PT_AVG) | $(getv eco PT_AVG) | $(getv beast PT_AVG) | $(getv sec PT_AVG) |"
-            echo "| Plaintext Latency p50 | $(getv chttp PT_P50) | $(getv eco PT_P50) | $(getv beast PT_P50) | $(getv sec PT_P50) |"
-            echo "| Plaintext Latency p75 | $(getv chttp PT_P75) | $(getv eco PT_P75) | $(getv beast PT_P75) | $(getv sec PT_P75) |"
-            echo "| Plaintext Latency p90 | $(getv chttp PT_P90) | $(getv eco PT_P90) | $(getv beast PT_P90) | $(getv sec PT_P90) |"
-            echo "| Plaintext Latency p99 | $(getv chttp PT_P99) | $(getv eco PT_P99) | $(getv beast PT_P99) | $(getv sec PT_P99) |"
-            echo "| Plaintext Latency Max | $(getv chttp PT_MAX) | $(getv eco PT_MAX) | $(getv beast PT_MAX) | $(getv sec PT_MAX) |"
-            echo "| **JSON RPS** | $(getv chttp JS_RPS) | $(getv eco JS_RPS) | $(getv beast JS_RPS) | $(getv sec JS_RPS) |"
-            echo "| JSON Transfer/sec | $(getv chttp JS_XFER) | $(getv eco JS_XFER) | $(getv beast JS_XFER) | $(getv sec JS_XFER) |"
-            echo "| JSON Latency Avg | $(getv chttp JS_AVG) | $(getv eco JS_AVG) | $(getv beast JS_AVG) | $(getv sec JS_AVG) |"
-            echo "| JSON Latency p50 | $(getv chttp JS_P50) | $(getv eco JS_P50) | $(getv beast JS_P50) | $(getv sec JS_P50) |"
-            echo "| JSON Latency p75 | $(getv chttp JS_P75) | $(getv eco JS_P75) | $(getv beast JS_P75) | $(getv sec JS_P75) |"
-            echo "| JSON Latency p90 | $(getv chttp JS_P90) | $(getv eco JS_P90) | $(getv beast JS_P90) | $(getv sec JS_P90) |"
-            echo "| JSON Latency p99 | $(getv chttp JS_P99) | $(getv eco JS_P99) | $(getv beast JS_P99) | $(getv sec JS_P99) |"
-            echo "| JSON Latency Max | $(getv chttp JS_MAX) | $(getv eco JS_MAX) | $(getv beast JS_MAX) | $(getv sec JS_MAX) |"
-            echo "| **Idle RSS (KB)** | $(getv chttp IDLE_RSS) | $(getv eco IDLE_RSS) | $(getv beast IDLE_RSS) | $(getv sec IDLE_RSS) |"
-            echo "| **Load RSS (KB)** | $(getv chttp LOAD_RSS) | $(getv eco LOAD_RSS) | $(getv beast LOAD_RSS) | $(getv sec LOAD_RSS) |"
-            echo "| Binary Size (KB) | $(getv chttp BIN_KB) | $(getv eco BIN_KB) | $(getv beast BIN_KB) | $(getv sec BIN_KB) |"
-            echo ""
-            echo "_Config: ubuntu-latest ($(nproc) vCPU), wrk -t2 -c64 -d5s --latency, 1s warmup._"
-          } >> "$GITHUB_STEP_SUMMARY"
+              results.append({
+                  "name": name,
+                  "pt_rps": pt_rps,
+                  "pt_lat": pt_lat,
+                  "pt_lat_us": parse_latency_us(pt_lat),
+                  "pt_p99": pt_p99,
+                  "pipe_rps": pipe_rps,
+                  "js_rps": js_rps,
+                  "js_lat": js_lat,
+                  "idle_mb": idle_kb / 1024.0,
+                  "peak_mb": peak_kb / 1024.0,
+              })
+
+          def medal_map(key, reverse=True):
+              medals = ["🥇", "🥈", "🥉"]
+              ordered = sorted(results, key=lambda r: r[key], reverse=reverse)
+              return {r["name"]: medals[i] for i, r in enumerate(ordered[:3])}
+
+          m_pt_rps = medal_map("pt_rps", True)
+          m_pt_lat = medal_map("pt_lat_us", False)
+          m_pipe   = medal_map("pipe_rps", True)
+          m_js_rps = medal_map("js_rps", True)
+          m_idle   = medal_map("idle_mb", False)
+          m_peak   = medal_map("peak_mb", False)
+
+          cpu_model = "unknown"
+          try:
+              with open("/proc/cpuinfo") as f:
+                  for line in f:
+                      if line.startswith("model name"):
+                          cpu_model = line.split(":", 1)[1].strip()
+                          break
+          except Exception:
+              pass
+
+          lines = [
+              "## HTTP Framework Benchmark Arena (Linux)",
+              "",
+              f"- **Host CPUs:** `{CPUS}` cores (`{cpu_model}`)",
+              f"- **Config:** `THREADS={CPUS}`, `CONNS={CONNS}`, `DURATION={DURATION}`, `WRK_THREADS={WRK_THREADS}`",
+              "- **Pipelining:** 16 requests/batch via `wrk` Lua script",
+              "",
+              "| Framework | Plaintext RPS | Plaintext Avg Latency | Plaintext P99 | Pipelined x16 RPS | JSON RPS | Idle RSS | Sampled Peak RSS |",
+              "|---|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in results:
+              n = r["name"]
+              lines.append(
+                  f"| **{n}** "
+                  f"| {m_pt_rps.get(n, '')} {r['pt_rps']:.2f} "
+                  f"| {m_pt_lat.get(n, '')} {r['pt_lat']} "
+                  f"| {r['pt_p99']} "
+                  f"| {m_pipe.get(n, '')} {r['pipe_rps']:.2f} "
+                  f"| {m_js_rps.get(n, '')} {r['js_rps']:.2f} "
+                  f"| {m_idle.get(n, '')} {r['idle_mb']:.2f} MB "
+                  f"| {m_peak.get(n, '')} {r['peak_mb']:.2f} MB |"
+              )
+
+          summary = "\n".join(lines) + "\n"
+          print("\n" + summary, flush=True)
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp:
+              with open(sp, "a") as f:
+                  f.write(summary)
+          PYEOF
