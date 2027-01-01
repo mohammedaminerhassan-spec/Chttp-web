@@ -2,6 +2,11 @@ name: Ultrantor vs Chttp Benchmark
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, perf/measure-http]
+    paths:
+      - ".github/workflows/ultrantor-vs-chttp.yml"
+      - "benchmarks/arena/ultrantor/**"
 
 jobs:
   compare:
@@ -87,8 +92,7 @@ jobs:
             sleep 1
           }
 
-          CHTTP_BIN=$(find build-chttp -maxdepth 3 -type f -executable -name "chttp*" | head -n1)
-          run_one "Chttp-web" "$CHTTP_BIN" 18080
+          run_one "Chttp-web" "build-chttp/bench_chttp" 18080
           run_one "ultrantor-eco-nosec" "build-ultrantor-eco/ultrantor_bench" 18081
           run_one "ultrantor-beast-nosec" "build-ultrantor-beast/ultrantor_bench" 18082
           run_one "ultrantor-beast-sec" "build-ultrantor-sec/ultrantor_bench" 18083
