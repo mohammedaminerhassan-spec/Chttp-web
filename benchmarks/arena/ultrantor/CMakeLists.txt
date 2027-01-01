@@ -20,3 +20,14 @@ add_subdirectory("${ULTRANTOR_DIR}" "${CMAKE_BINARY_DIR}/ultrantor_build")
 
 add_executable(ultrantor_bench main.cpp)
 target_link_libraries(ultrantor_bench PRIVATE ultrantor::ultrantor)
+
+# Match Chttp-web arena binary linkage on Linux: static + gc-sections + strip
+# removes libstdc++.so / ld.so faulted pages from Idle & Peak RSS.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(ultrantor_bench PRIVATE $<$<CONFIG:Release>:-O3 -ffunction-sections -fdata-sections>)
+    if(NOT ULTRANTOR_SECURITY_MODE)
+        target_link_options(ultrantor_bench PRIVATE $<$<CONFIG:Release>:-static -Wl,--gc-sections -Wl,-z,noseparate-code -Wl,-w -Wl,-s>)
+    else()
+        target_link_options(ultrantor_bench PRIVATE $<$<CONFIG:Release>:-Wl,--gc-sections -Wl,-s>)
+    endif()
+endif()
