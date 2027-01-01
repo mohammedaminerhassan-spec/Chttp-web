@@ -1,4 +1,4 @@
-name: Ultrantor vs Chttp Benchmark
+name: Ultrantor vs Chttp Fast Benchmark
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ on:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - name: Checkout Chttp-web
         uses: actions/checkout@v4
@@ -24,72 +24,70 @@ jobs:
           repository: mohammedaminerhassan-spec/ultrantor
           path: ultrantor
 
-      - name: Install tools (wrk, openssl, cmake)
+      - name: Install tools (wrk, openssl)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build wrk libssl-dev
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake ninja-build wrk libssl-dev
 
-      - name: Build Chttp-web arena server
+      - name: Build all binaries (Chttp + ultrantor eco/beast/sec)
         run: |
-          cmake -S Chttp-web/benchmarks/arena/chttp -B build-chttp -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release
+          cmake -S Chttp-web/benchmarks/arena/chttp -B build-chttp -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-chttp -j$(nproc)
 
-      - name: Build ultrantor (eco-nosec)
-        run: |
           cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-eco -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=OFF \
-            -DULTRANTOR_SECURITY_MODE=OFF \
-            -DULTRANTOR_ENABLE_FAST_JSON=ON \
-            -DULTRANTOR_MINIMAL_RAM=ON
+            -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=OFF -DULTRANTOR_SECURITY_MODE=OFF \
+            -DULTRANTOR_ENABLE_FAST_JSON=ON -DULTRANTOR_MINIMAL_RAM=ON
           cmake --build build-ultrantor-eco -j$(nproc)
 
-      - name: Build ultrantor (beast-nosec)
-        run: |
           cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-beast -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=ON \
-            -DULTRANTOR_SECURITY_MODE=OFF \
+            -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=ON -DULTRANTOR_SECURITY_MODE=OFF \
             -DULTRANTOR_ENABLE_FAST_JSON=ON
           cmake --build build-ultrantor-beast -j$(nproc)
 
-      - name: Build ultrantor (beast-sec)
-        run: |
           cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-sec -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DULTRANTOR_DIR=$PWD/ultrantor \
-            -DULTRANTOR_PERFORMANCE_MODE=ON \
-            -DULTRANTOR_SECURITY_MODE=ON \
+            -DCMAKE_BUILD_TYPE=Release -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=ON -DULTRANTOR_SECURITY_MODE=ON \
             -DULTRANTOR_ENABLE_FAST_JSON=ON
           cmake --build build-ultrantor-sec -j$(nproc)
 
-      - name: Run same-runner HTTP/1.1 & JSON comparison
+      - name: Fast HTTP/1.1 plaintext + JSON + RAM benchmark
         run: |
           set -e
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Ultrantor vs Chttp-web (same runner)"
+            echo "| Target | Idle RSS (KB) | Load RSS (KB) | Plaintext RPS | Plaintext Avg Latency | JSON RPS | JSON Avg Latency |"
+            echo "|---|---:|---:|---:|---:|---:|---:|"
+          } >> "$SUMMARY"
+
           run_one() {
             local name="$1"
             local bin="$2"
             local port="$3"
-            echo "========================================"
-            echo "BENCHMARK: $name"
-            echo "========================================"
             PORT="$port" THREADS="$(nproc)" "$bin" &
             local pid=$!
-            sleep 1
-            echo "--- Idle RSS (KB) ---"
-            ps -o rss= -p "$pid" || true
-            echo "--- /plaintext ---"
-            wrk -t2 -c64 -d10s --latency "http://127.0.0.1:${port}/plaintext" || true
-            echo "--- /json ---"
-            wrk -t2 -c64 -d10s --latency "http://127.0.0.1:${port}/json" || true
-            echo "--- Post-load RSS (KB) ---"
-            ps -o rss= -p "$pid" || true
-            kill -TERM "$pid" || true
-            wait "$pid" || true
-            sleep 1
+            sleep 0.5
+            local idle_rss=$(ps -o rss= -p "$pid" | tr -d ' ')
+
+            echo "===== $name (/plaintext) ====="
+            local pt_out=$(wrk -t2 -c64 -d5s --latency "http://127.0.0.1:${port}/plaintext")
+            echo "$pt_out"
+            local pt_rps=$(echo "$pt_out" | awk '/Requests\/sec:/ {print $2}')
+            local pt_lat=$(echo "$pt_out" | awk '/^[[:space:]]*Latency/ {print $2; exit}')
+
+            echo "===== $name (/json) ====="
+            local js_out=$(wrk -t2 -c64 -d5s --latency "http://127.0.0.1:${port}/json")
+            echo "$js_out"
+            local js_rps=$(echo "$js_out" | awk '/Requests\/sec:/ {print $2}')
+            local js_lat=$(echo "$js_out" | awk '/^[[:space:]]*Latency/ {print $2; exit}')
+
+            local load_rss=$(ps -o rss= -p "$pid" | tr -d ' ')
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+
+            echo "| $name | ${idle_rss:-?} | ${load_rss:-?} | ${pt_rps:-?} | ${pt_lat:-?} | ${js_rps:-?} | ${js_lat:-?} |" >> "$SUMMARY"
           }
 
           run_one "Chttp-web" "build-chttp/bench_chttp" 18080
