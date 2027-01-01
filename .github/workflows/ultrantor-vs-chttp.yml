@@ -1,0 +1,94 @@
+name: Ultrantor vs Chttp Benchmark
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Chttp-web
+        uses: actions/checkout@v4
+        with:
+          path: Chttp-web
+
+      - name: Checkout ultrantor
+        uses: actions/checkout@v4
+        with:
+          repository: mohammedaminerhassan-spec/ultrantor
+          path: ultrantor
+
+      - name: Install tools (wrk, openssl, cmake)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build wrk libssl-dev
+
+      - name: Build Chttp-web arena server
+        run: |
+          cmake -S Chttp-web/benchmarks/arena/chttp -B build-chttp -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-chttp -j$(nproc)
+
+      - name: Build ultrantor (eco-nosec)
+        run: |
+          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-eco -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=OFF \
+            -DULTRANTOR_SECURITY_MODE=OFF \
+            -DULTRANTOR_ENABLE_FAST_JSON=ON \
+            -DULTRANTOR_MINIMAL_RAM=ON
+          cmake --build build-ultrantor-eco -j$(nproc)
+
+      - name: Build ultrantor (beast-nosec)
+        run: |
+          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-beast -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=ON \
+            -DULTRANTOR_SECURITY_MODE=OFF \
+            -DULTRANTOR_ENABLE_FAST_JSON=ON
+          cmake --build build-ultrantor-beast -j$(nproc)
+
+      - name: Build ultrantor (beast-sec)
+        run: |
+          cmake -S Chttp-web/benchmarks/arena/ultrantor -B build-ultrantor-sec -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DULTRANTOR_DIR=$PWD/ultrantor \
+            -DULTRANTOR_PERFORMANCE_MODE=ON \
+            -DULTRANTOR_SECURITY_MODE=ON \
+            -DULTRANTOR_ENABLE_FAST_JSON=ON
+          cmake --build build-ultrantor-sec -j$(nproc)
+
+      - name: Run same-runner HTTP/1.1 & JSON comparison
+        run: |
+          set -e
+          run_one() {
+            local name="$1"
+            local bin="$2"
+            local port="$3"
+            echo "========================================"
+            echo "BENCHMARK: $name"
+            echo "========================================"
+            PORT="$port" THREADS="$(nproc)" "$bin" &
+            local pid=$!
+            sleep 1
+            echo "--- Idle RSS (KB) ---"
+            ps -o rss= -p "$pid" || true
+            echo "--- /plaintext ---"
+            wrk -t2 -c64 -d10s --latency "http://127.0.0.1:${port}/plaintext" || true
+            echo "--- /json ---"
+            wrk -t2 -c64 -d10s --latency "http://127.0.0.1:${port}/json" || true
+            echo "--- Post-load RSS (KB) ---"
+            ps -o rss= -p "$pid" || true
+            kill -TERM "$pid" || true
+            wait "$pid" || true
+            sleep 1
+          }
+
+          CHTTP_BIN=$(find build-chttp -maxdepth 3 -type f -executable -name "chttp*" | head -n1)
+          run_one "Chttp-web" "$CHTTP_BIN" 18080
+          run_one "ultrantor-eco-nosec" "build-ultrantor-eco/ultrantor_bench" 18081
+          run_one "ultrantor-beast-nosec" "build-ultrantor-beast/ultrantor_bench" 18082
+          run_one "ultrantor-beast-sec" "build-ultrantor-sec/ultrantor_bench" 18083
